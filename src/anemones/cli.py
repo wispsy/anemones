@@ -1,0 +1,171 @@
+"""Command-line interface for anemones."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from pathlib import Path
+import ssl
+import sys
+
+from .agent import HostAgent
+from .client import ForwardListener
+from .identity import ExportTarget, HostPolicy, PeerIdentity, build_mtls_context, load_cert_fingerprint
+from .server import GatewayServer, GatewayServerConfig, SessionGrant
+
+
+def _parse_kv(items: list[str], *, label: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"{label} entry must use KEY=VALUE format")
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def _gateway_client_ssl(cafile: str | None) -> ssl.SSLContext | None:
+    return ssl.create_default_context(cafile=cafile) if cafile else None
+
+
+def _cmd_fingerprint(args: argparse.Namespace) -> int:
+    print(load_cert_fingerprint(args.cert))
+    return 0
+
+
+async def _cmd_server(args: argparse.Namespace) -> int:
+    tokens = _parse_kv(args.token, label="token")
+    sessions: dict[str, SessionGrant] = {}
+    for spec in args.session:
+        parts = spec.split(":")
+        if len(parts) != 3:
+            raise ValueError("session must use SESSION_ID:CLIENT_PEER:HOST_PEER")
+        sid, client_peer, host_peer = parts
+        sessions[sid] = SessionGrant(sid, client_peer, host_peer)
+    ssl_ctx: ssl.SSLContext | None = None
+    if args.cert and args.key:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(args.cert, args.key)
+    cfg = GatewayServerConfig(host=args.host, port=args.port, tokens=tokens, sessions=sessions)
+    async with GatewayServer(cfg, ssl_context=ssl_ctx) as srv:
+        addr = srv.address
+        scheme = "wss" if ssl_ctx else "ws"
+        print(f"anemones gateway listening on {scheme}://{addr[0]}:{addr[1]}/", flush=True)
+        await asyncio.Event().wait()
+    return 0
+
+
+async def _cmd_agent(args: argparse.Namespace) -> int:
+    export_host, export_port_str = args.target.rsplit(":", 1)
+    target = ExportTarget(args.export_name, export_host, int(export_port_str))
+    client_peer = PeerIdentity.from_pem_file(args.client_id, args.client_cert)
+    policy = HostPolicy(
+        exports={args.export_name: target},
+        peer_grants={args.client_id: frozenset({args.export_name})},
+    )
+    host_ctx = build_mtls_context(
+        server_side=True,
+        certfile=args.cert,
+        keyfile=args.key,
+        trusted_peers=(client_peer,),
+    )
+    agent = HostAgent(
+        gateway_url=args.gateway,
+        gateway_token=args.token,
+        host_ssl_context=host_ctx,
+        trusted_clients={args.client_id: client_peer},
+        policy=policy,
+        gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
+    )
+    await agent.serve_session(args.session, expected_client_id=args.client_id)
+    return 0
+
+
+async def _cmd_forward(args: argparse.Namespace) -> int:
+    host_peer = PeerIdentity.from_pem_file(args.host_id, args.host_cert)
+    client_ctx = build_mtls_context(
+        server_side=False,
+        certfile=args.cert,
+        keyfile=args.key,
+        trusted_peers=(host_peer,),
+    )
+    async with ForwardListener(
+        listen_host=args.listen_host,
+        listen_port=args.listen_port,
+        gateway_url=args.gateway,
+        gateway_token=args.token,
+        session_id=args.session,
+        export_name=args.export_name,
+        client_ssl_context=client_ctx,
+        trusted_hosts={args.host_id: host_peer},
+        expected_host_id=args.host_id,
+        gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
+    ) as listener:
+        addr = listener.address
+        print(f"anemones forwarding 127.0.0.1:{addr[1]} -> {args.host_id}:{args.export_name}", flush=True)
+        await asyncio.Event().wait()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="anemones", description="First-party mTLS remote access over SGW1.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    fp = sub.add_parser("fingerprint", help="Print SHA-256 DER fingerprint of a PEM certificate.")
+    fp.add_argument("cert", type=Path)
+
+    srv = sub.add_parser("server", help="Run the reference GatewayApp serve-asgi server.")
+    srv.add_argument("--host", default="127.0.0.1")
+    srv.add_argument("--port", type=int, default=8443)
+    srv.add_argument("--cert", default=None)
+    srv.add_argument("--key", default=None)
+    srv.add_argument("--token", action="append", default=[], help="TOKEN=PEER mapping")
+    srv.add_argument("--session", action="append", default=[], help="SESSION_ID:CLIENT_PEER:HOST_PEER")
+
+    ag = sub.add_parser("agent", help="Run a host agent serving one named TCP export session.")
+    ag.add_argument("--gateway", required=True)
+    ag.add_argument("--gateway-ca", default=None)
+    ag.add_argument("--token", required=True)
+    ag.add_argument("--session", required=True)
+    ag.add_argument("--cert", required=True)
+    ag.add_argument("--key", required=True)
+    ag.add_argument("--client-id", required=True)
+    ag.add_argument("--client-cert", required=True)
+    ag.add_argument("--export-name", required=True)
+    ag.add_argument("--target", required=True, help="HOST:PORT")
+
+    fw = sub.add_parser("forward", help="Listen locally and forward one TCP connection to a host export.")
+    fw.add_argument("--gateway", required=True)
+    fw.add_argument("--gateway-ca", default=None)
+    fw.add_argument("--token", required=True)
+    fw.add_argument("--session", required=True)
+    fw.add_argument("--cert", required=True)
+    fw.add_argument("--key", required=True)
+    fw.add_argument("--host-id", required=True)
+    fw.add_argument("--host-cert", required=True)
+    fw.add_argument("--export-name", required=True)
+    fw.add_argument("--listen-host", default="127.0.0.1")
+    fw.add_argument("--listen-port", type=int, default=0)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "fingerprint":
+            return _cmd_fingerprint(args)
+        if args.command == "server":
+            return asyncio.run(_cmd_server(args))
+        if args.command == "agent":
+            return asyncio.run(_cmd_agent(args))
+        if args.command == "forward":
+            return asyncio.run(_cmd_forward(args))
+    except KeyboardInterrupt:
+        return 130
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

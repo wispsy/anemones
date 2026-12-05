@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: Standard macOS runner (Intel can avoid Arm capacity delays)
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
+          - macos-15-intel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.macos_runner || 'macos-latest' }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, "${{ inputs.macos_runner || 'macos-latest' }}"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa4fa41551a30e30af # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - name: Install build tooling
+        run: python -m pip install uv==0.13.9
+      - name: Install locked project
+        run: uv sync --locked
+      - name: Compile and test
+        run: |
+          uv run --locked python -W error -m compileall -q src tests scripts
+          uv run --locked python -W error -m unittest discover -s tests -v
+      - name: Build and verify installed wheel and source
+        run: |
+          uv build
+          uv run --locked python scripts/check_distributions.py

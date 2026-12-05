@@ -73,13 +73,17 @@ async def bridge_tcp_over_tls(
     *,
     initial_window: int = DEFAULT_STREAM_WINDOW,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    half_close_timeout: float = 5.0,
 ) -> None:
     """Bridge one bidirectional TCP stream over a single FrameCodec until EOF or disconnect."""
     if initial_window < chunk_size:
         raise ValueError("initial_window must be >= chunk_size")
+    if half_close_timeout <= 0:
+        raise ValueError("half_close_timeout must be positive")
     credit_threshold = max(1, initial_window // 4)
     max_window = initial_window * 2
     send_window = initial_window
+    recv_window = initial_window
     window_event = asyncio.Event()
     window_event.set()
     remote_closed = False
@@ -103,7 +107,7 @@ async def bridge_tcp_over_tls(
             await codec.send_frame(FRAME_DATA, data)
 
     async def downlink() -> None:
-        nonlocal send_window, remote_closed
+        nonlocal send_window, recv_window, remote_closed
         unacked = 0
         while True:
             try:
@@ -115,12 +119,16 @@ async def bridge_tcp_over_tls(
             if frame_type == FRAME_DATA:
                 if not payload:
                     raise StreamProtocolError("empty DATA frame")
+                if len(payload) > recv_window:
+                    raise StreamProtocolError("receive window exceeded")
+                recv_window -= len(payload)
                 tcp_writer.write(payload)
                 await tcp_writer.drain()
                 unacked += len(payload)
                 if unacked >= credit_threshold:
                     grant = unacked
                     unacked = 0
+                    recv_window = min(max_window, recv_window + grant)
                     await codec.send_frame(FRAME_CREDIT, struct.pack("!I", grant))
             elif frame_type == FRAME_CREDIT:
                 if len(payload) != 4:
@@ -147,7 +155,7 @@ async def bridge_tcp_over_tls(
     try:
         done, pending = await asyncio.wait(
             [up_task, down_task],
-            return_when=asyncio.FIRST_EXCEPTION,
+            return_when=asyncio.FIRST_COMPLETED,
         )
         for task in done:
             exc = task.exception()
@@ -156,7 +164,14 @@ async def bridge_tcp_over_tls(
                     p.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
                 raise exc
-        await asyncio.gather(*pending)
+        if pending:
+            try:
+                async with asyncio.timeout(half_close_timeout):
+                    await asyncio.gather(*pending)
+            except TimeoutError:
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
     except BaseException:
         for task in (up_task, down_task):
             if not task.done():

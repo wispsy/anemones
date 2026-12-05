@@ -59,6 +59,7 @@ class PairedChannelCarrier:
         self._max_chunk_bytes = max_chunk_bytes
 
         self._send_credits = window_frames
+        self._recv_credits = window_frames
         self._credit_event = asyncio.Event()
         self._credit_event.set()
         self._publish_lock = asyncio.Lock()
@@ -72,7 +73,7 @@ class PairedChannelCarrier:
         self._closed = False
         self._error: BaseException | None = None
         self._tls_inbox: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(
-            maxsize=max(16, window_frames * 4)
+            maxsize=window_frames + 2
         )
         self._pump_task: asyncio.Task[None] | None = None
 
@@ -140,14 +141,12 @@ class PairedChannelCarrier:
                     data = body[4:]
                     if not data:
                         raise CarrierError("empty_tls_frame")
+                    if self._recv_credits <= 0:
+                        raise CarrierError("carrier_credit_exceeded")
                     if self._tls_inbox.full():
                         raise CarrierError("tls_inbox_overflow")
+                    self._recv_credits -= 1
                     self._tls_inbox.put_nowait(data)
-                    self._consumed_since_credit += 1
-                    if self._consumed_since_credit >= self._credit_batch:
-                        grant = self._consumed_since_credit
-                        self._consumed_since_credit = 0
-                        await self._publish_control(bytes([_TAG_CREDIT]) + struct.pack("!H", grant))
                 elif tag == _TAG_CLOSE:
                     self._signal_eof()
                     return
@@ -156,11 +155,12 @@ class PairedChannelCarrier:
         except asyncio.CancelledError:
             self._signal_eof()
             raise
-        except (GatewayClientError, CarrierError, OSError) as exc:
-            self._fail(exc if isinstance(exc, CarrierError) else CarrierError(str(exc)))
+        except Exception as exc:
+            self._fail(exc if isinstance(exc, CarrierError) else CarrierError(str(exc) or type(exc).__name__))
 
     def _signal_eof(self) -> None:
         self._closed = True
+        self._ready_event.set()
         self._credit_event.set()
         if not self._tls_inbox.full():
             self._tls_inbox.put_nowait(None)
@@ -169,6 +169,7 @@ class PairedChannelCarrier:
         if self._error is None:
             self._error = exc
         self._closed = True
+        self._ready_event.set()
         self._credit_event.set()
         if self._tls_inbox.full():
             try:
@@ -212,7 +213,9 @@ class PairedChannelCarrier:
                     raise err
 
     async def recv_tls(self, *, timeout: float | None = None) -> bytes | None:
-        """Receive the next ordered TLS ciphertext chunk, or None on clean carrier close."""
+        """Receive the next ordered TLS ciphertext chunk and replenish credits on consumption."""
+        if self._error is not None and self._tls_inbox.empty():
+            raise self._error
         if timeout is None:
             item = await self._tls_inbox.get()
         else:
@@ -220,6 +223,13 @@ class PairedChannelCarrier:
                 item = await self._tls_inbox.get()
         if isinstance(item, BaseException):
             raise item
+        if item is not None:
+            self._consumed_since_credit += 1
+            if self._consumed_since_credit >= self._credit_batch and not self._closed:
+                grant = self._consumed_since_credit
+                self._consumed_since_credit = 0
+                self._recv_credits = min(self._window_frames, self._recv_credits + grant)
+                await self._publish_control(bytes([_TAG_CREDIT]) + struct.pack("!H", grant))
         return item
 
     async def close(self, *, notify_peer: bool = True) -> None:

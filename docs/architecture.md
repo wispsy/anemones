@@ -5,15 +5,18 @@
 ```text
 Local TCP Socket <--> ForwardListener / HostAgent (Named Export Grant)
                           │
-                      FrameCodec (OPEN, OPEN_OK/ERR, DATA, CREDIT, CLOSE)
+                      FrameCodec + bridge_tcp_over_tls
+                      (OPEN, OPEN_OK/ERR, DATA, CREDIT, CLOSE;
+                       recv_window enforcement & half-close deadlines)
                           │
                       TLSChannel (TLS 1.3 mTLS via ssl.SSLObject + MemoryBIO)
                           │
-                      PairedChannelCarrier (READY barrier, seq, carrier credits)
+                      PairedChannelCarrier
+                      (READY barrier, seq, consumption-coupled credits)
                           │
-                      SGW1Client (RFC 6455 WSS + serve-gateway.v1.binary)
+                      SGW1Client (RFC 6455 WSS-by-default + serve-gateway.v1.binary)
                           │
-                      GatewayServer (serve-asgi + serve-gateway.GatewayApp)
+                      GatewayServer (serve-asgi Server + serve-gateway.GatewayApp)
 ```
 
 ## Key Invariants
@@ -23,15 +26,12 @@ Local TCP Socket <--> ForwardListener / HostAgent (Named Export Grant)
    - *Peer mTLS identity:* TLS 1.3 `CERT_REQUIRED` verified against pre-provisioned peer certificates and pinned by SHA-256 of `getpeercert(binary_form=True)`.
    - *Host export grant:* `HostPolicy.authorize_export(device_id, export_name)` resolves an explicit local `(host, port)` target only when `device_id` is granted `export_name`.
 
-2. **Pre-TLS readiness & fail-closed carrier:**
-   `GatewayApp` reports `published` with `overflow: false` even when no subscriber is attached yet. `PairedChannelCarrier.wait_ready()` confirms both subscriptions and exchanges `READY` beacons before feeding TLS handshake bytes. Any sequence gap, carrier overflow, or WebSocket disconnect tears down the TLS session and closes the local TCP stream immediately.
+2. **Transport security defaults:**
+   `SGW1Client.connect` and `anemones server` require TLS (`wss://` / `--cert` + `--key`) by default. Plaintext `ws://` requires an explicit `allow_insecure_ws=True` / `--allow-insecure-ws` development opt-in.
 
-3. **Two-level flow control:**
-   - *Carrier credits* bound unacknowledged `SGW1` frames per direction (`window_frames = 6`) well below `Gateway`'s default `queue_size = 16`.
-   - *Stream byte credits* (`CREDIT` frames) propagate backpressure from slow local TCP writers back to the remote TCP reader.
+3. **Pre-TLS readiness & fail-closed carrier:**
+   `GatewayApp` reports `published` with `overflow: false` even when no subscriber is attached yet. `PairedChannelCarrier.wait_ready()` confirms both subscriptions and exchanges `READY` beacons before feeding TLS handshake bytes. Any sequence gap, carrier overflow, uncredited frame overrun, pump error/timeout, or WebSocket disconnect fails closed and wakes all blocked readers and writers.
 
-## Roadmap
-
-- **Multi-stream multiplexing & SOCKS5:** Layer stream IDs on top of the qualified single-stream framing once multi-session needs require it.
-- **Clownfish terminal bridge:** Expose a named `terminal` export backed by `clownfish.TerminalSession` snapshots/diffs or raw PTY bytes.
-- **Native WebRTC / ICE mode:** Use `serve_gateway.signaling.SignalingApp` and `serve_gateway.turn_server.TurnServer` behind the same carrier/identity boundary.
+4. **Two-level backpressure & half-close bounds:**
+   - *Carrier credits* are replenished only when `recv_tls()` actually consumes ciphertext from the bounded inbox (`window_frames = 6`), keeping `Gateway` queue pressure well below `queue_size = 16`.
+   - *Stream byte credits* (`CREDIT` frames) enforce both sender-side windows and receiver-side `recv_window` validation (`StreamProtocolError` on overrun), while `half_close_timeout` bounds half-closed TCP teardown.

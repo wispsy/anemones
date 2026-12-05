@@ -91,6 +91,8 @@ class PairedChannelCarrier:
                         await asyncio.wait_for(self._ready_event.wait(), timeout=0.025)
                     except TimeoutError:
                         continue
+                if self._closed:
+                    raise self._error or CarrierError("carrier_closed_during_ready")
         except BaseException:
             await self.close(notify_peer=False)
             raise

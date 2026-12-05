@@ -6,8 +6,8 @@ import asyncio
 from collections.abc import Mapping
 import ssl
 
-from .gateway_client import SGW1Client
-from .identity import HostPolicy, PeerIdentity
+from .gateway_client import GatewayClosedError, SGW1Client
+from .identity import AuthenticationError, HostPolicy, PeerIdentity
 from .stream import (
     FRAME_OPEN,
     FRAME_OPEN_ERR,
@@ -102,3 +102,32 @@ class HostAgent:
                     pass
             await tls.close(notify_peer=True)
             await client.close()
+
+    async def serve_forever(
+        self,
+        session_id: str,
+        *,
+        expected_client_id: str | None = None,
+        timeout: float = 10.0,
+        stop_event: asyncio.Event | None = None,
+        retry_delay: float = 0.05,
+    ) -> None:
+        """Repeatedly serve sequential sessions until stop_event is set or cancelled."""
+        while stop_event is None or not stop_event.is_set():
+            try:
+                await self.serve_session(
+                    session_id,
+                    expected_client_id=expected_client_id,
+                    timeout=timeout,
+                )
+            except (
+                OSError,
+                EOFError,
+                TimeoutError,
+                ssl.SSLError,
+                AuthenticationError,
+                GatewayClosedError,
+            ):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                await asyncio.sleep(retry_delay)

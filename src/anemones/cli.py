@@ -134,7 +134,10 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
         allow_insecure_ws=args.allow_insecure_ws,
     )
-    await agent.serve_session(args.session, expected_client_id=args.client_id)
+    if args.persist:
+        await agent.serve_forever(args.session, expected_client_id=args.client_id)
+    else:
+        await agent.serve_session(args.session, expected_client_id=args.client_id)
     return 0
 
 
@@ -159,10 +162,14 @@ async def _cmd_forward(args: argparse.Namespace) -> int:
         expected_host_id=args.host_id,
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
         allow_insecure_ws=args.allow_insecure_ws,
+        once=not args.persist,
     ) as listener:
         addr = listener.address
         print(f"anemones forwarding 127.0.0.1:{addr[1]} -> {args.host_id}:{args.export_name}", flush=True)
-        await asyncio.Event().wait()
+        if args.persist:
+            await asyncio.Event().wait()
+        else:
+            await listener.wait_done()
     return 0
 
 
@@ -196,6 +203,9 @@ def build_parser() -> argparse.ArgumentParser:
     ag.add_argument("--export-name", required=True)
     ag.add_argument("--target", required=True, help="HOST:PORT")
     ag.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
+    ag_mode = ag.add_mutually_exclusive_group()
+    ag_mode.add_argument("--once", action="store_true", help="Serve one session and exit (default)")
+    ag_mode.add_argument("--persist", action="store_true", help="Keep serving sequential sessions")
 
     fw = sub.add_parser("forward", help="Listen locally and forward one TCP connection to a host export.")
     fw.add_argument("--gateway", required=True)
@@ -211,6 +221,9 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--listen-host", default="127.0.0.1")
     fw.add_argument("--listen-port", type=int, default=0)
     fw.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
+    fw_mode = fw.add_mutually_exclusive_group()
+    fw_mode.add_argument("--once", action="store_true", help="Forward one TCP connection and exit (default)")
+    fw_mode.add_argument("--persist", action="store_true", help="Keep accepting sequential TCP connections")
 
     return parser
 

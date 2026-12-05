@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Mapping
 import ssl
 
-from .gateway_client import SGW1Client
+from .gateway_client import GatewayClientError, SGW1Client
 from .identity import PeerIdentity
 from .stream import (
     FRAME_OPEN,
@@ -104,6 +104,7 @@ class ForwardListener:
         gateway_ssl_context: ssl.SSLContext | None = None,
         timeout: float = 10.0,
         allow_insecure_ws: bool = False,
+        once: bool = True,
     ) -> None:
         self._listen_host = listen_host
         self._listen_port = listen_port
@@ -117,9 +118,12 @@ class ForwardListener:
         self._gateway_ssl_context = gateway_ssl_context
         self._timeout = timeout
         self._allow_insecure_ws = allow_insecure_ws
+        self._once = once
         self._server: asyncio.Server | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._accepted = False
+        self._busy = False
+        self._done = asyncio.Event()
         self.address: tuple[str, int] | None = None
 
     async def start(self) -> tuple[str, int]:
@@ -135,10 +139,11 @@ class ForwardListener:
         return self.address
 
     async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._accepted:
+        if (self._once and self._accepted) or self._busy:
             writer.close()
             return
         self._accepted = True
+        self._busy = True
         self._active_task = asyncio.current_task()
         tunnel: ForwardTunnel | None = None
         try:
@@ -155,9 +160,10 @@ class ForwardListener:
                 allow_insecure_ws=self._allow_insecure_ws,
             )
             await tunnel.bridge(reader, writer)
-        except (OSError, EOFError, TimeoutError, ssl.SSLError, ExportDeniedError):
+        except (OSError, EOFError, TimeoutError, ssl.SSLError, ExportDeniedError, GatewayClientError):
             pass
         finally:
+            self._busy = False
             if tunnel is not None:
                 await tunnel.close()
             if not writer.is_closing():
@@ -167,14 +173,19 @@ class ForwardListener:
                         await writer.wait_closed()
                 except (OSError, TimeoutError):
                     pass
+            if self._once:
+                self._done.set()
 
     async def wait_done(self) -> None:
-        """Wait for the active forwarded connection to complete, if any."""
-        if self._active_task is not None:
+        """Wait for the one-shot forwarded connection (or active connection) to complete."""
+        if self._once:
+            await self._done.wait()
+        elif self._active_task is not None:
             await self._active_task
 
     async def close(self) -> None:
         """Stop listening and cancel any active bridge."""
+        self._done.set()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()

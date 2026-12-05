@@ -1,0 +1,36 @@
+version = 1
+revision = 5
+requires-python = ">=3.14"
+
+[[package]]
+name = "anemones"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "serve-asgi" },
+    { name = "serve-gateway" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "serve-asgi", specifier = ">=1.0.0" },
+    { name = "serve-gateway", specifier = ">=1.0.0" },
+]
+
+[[package]]
+name = "serve-asgi"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/5d/5c/634190dd8a52281909fa773bfe6abb8227e83a82bc2631b8d4eb4d59fe60/serve_asgi-1.0.0.tar.gz", hash = "sha256:a7de7c887a04a1cb6031efbb16b3f832658a74cc77dfbdb1b7dfc943703e97c2", size = 91766, upload-time = "2026-12-03T08:27:54.393Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a3/7a/615816377a6314d8550f2915235fac7a637c78b17d11078a5996459d0cea/serve_asgi-1.0.0-py3-none-any.whl", hash = "sha256:e91862a8951a9bc51cb5040b8692b56665a49572dbd5af8bde00da603de54db5", size = 25122, upload-time = "2026-12-03T08:27:53.288Z" },
+]
+
+[[package]]
+name = "serve-gateway"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/b5/c0/52c7901aa8e7a089c4a8eb15bac2d565b519b99496a26ffa3e20b7ec6e84/serve_gateway-1.0.0.tar.gz", hash = "sha256:bbd7fdc51a23ccd4fc30281d1eafd6ea03bc7633431a7331954ac0ab5fd924f9", size = 181929, upload-time = "2026-12-03T08:27:53.227Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/88/62/800a2b6f302b36c574a63f3b76e90964f15db82bbf7222981b82c0716126/serve_gateway-1.0.0-py3-none-any.whl", hash = "sha256:bedd4c709d5a239e812b8469ec231018918bed89e1bdb148668bb184d7e38f39", size = 70783, upload-time = "2026-12-03T08:27:52.096Z" },
+]

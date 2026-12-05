@@ -150,7 +150,7 @@ class GatewayServer:
 
     async def close(self) -> None:
         """Stop the underlying serve-asgi server and wait for cleanup."""
-        self._server._stop.set()
+        self._server.shutdown()
         if self._task is not None:
             try:
                 async with asyncio.timeout(5.0):

@@ -158,9 +158,12 @@ class SGW1Client:
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
         max_inbox: int = DEFAULT_MAX_INBOX,
         connect_timeout: float = 10.0,
+        allow_insecure_ws: bool = False,
     ) -> SGW1Client:
         """Open a WebSocket connection, negotiate SGW1, and wait for gateway 'connected'."""
         use_tls, host, port, target, host_header = _parse_ws_url(url)
+        if not use_tls and not allow_insecure_ws:
+            raise ValueError("plaintext ws:// is disabled by default; use wss:// or pass allow_insecure_ws=True")
         ctx = ssl_context
         if use_tls and ctx is None:
             ctx = ssl.create_default_context()

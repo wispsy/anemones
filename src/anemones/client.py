@@ -49,6 +49,7 @@ async def open_forward_tunnel(
     expected_host_id: str,
     gateway_ssl_context: ssl.SSLContext | None = None,
     timeout: float = 10.0,
+    allow_insecure_ws: bool = False,
 ) -> ForwardTunnel:
     """Connect to the gateway, authenticate host mTLS, and open a named export stream."""
     sgw = await SGW1Client.connect(
@@ -56,6 +57,7 @@ async def open_forward_tunnel(
         ssl_context=gateway_ssl_context,
         headers={"Authorization": f"Bearer {gateway_token}"},
         connect_timeout=timeout,
+        allow_insecure_ws=allow_insecure_ws,
     )
     carrier = PairedChannelCarrier(
         sgw,
@@ -101,6 +103,7 @@ class ForwardListener:
         expected_host_id: str,
         gateway_ssl_context: ssl.SSLContext | None = None,
         timeout: float = 10.0,
+        allow_insecure_ws: bool = False,
     ) -> None:
         self._listen_host = listen_host
         self._listen_port = listen_port
@@ -113,6 +116,7 @@ class ForwardListener:
         self._expected_host_id = expected_host_id
         self._gateway_ssl_context = gateway_ssl_context
         self._timeout = timeout
+        self._allow_insecure_ws = allow_insecure_ws
         self._server: asyncio.Server | None = None
         self._active_task: asyncio.Task[None] | None = None
         self._accepted = False
@@ -148,6 +152,7 @@ class ForwardListener:
                 expected_host_id=self._expected_host_id,
                 gateway_ssl_context=self._gateway_ssl_context,
                 timeout=self._timeout,
+                allow_insecure_ws=self._allow_insecure_ws,
             )
             await tunnel.bridge(reader, writer)
         except (OSError, EOFError, TimeoutError, ssl.SSLError, ExportDeniedError):

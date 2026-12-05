@@ -31,6 +31,7 @@ class HostAgent:
         trusted_clients: Mapping[str, PeerIdentity],
         policy: HostPolicy,
         gateway_ssl_context: ssl.SSLContext | None = None,
+        allow_insecure_ws: bool = False,
     ) -> None:
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
@@ -38,6 +39,7 @@ class HostAgent:
         self._trusted_clients = dict(trusted_clients)
         self._policy = policy
         self._gateway_ssl_context = gateway_ssl_context
+        self._allow_insecure_ws = allow_insecure_ws
 
     async def serve_session(
         self,
@@ -52,6 +54,7 @@ class HostAgent:
             ssl_context=self._gateway_ssl_context,
             headers={"Authorization": f"Bearer {self._gateway_token}"},
             connect_timeout=timeout,
+            allow_insecure_ws=self._allow_insecure_ws,
         )
         carrier = PairedChannelCarrier(
             client,

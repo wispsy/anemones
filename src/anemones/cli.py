@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import os
 from pathlib import Path
 import ssl
+import stat
 import sys
 
 from .agent import HostAgent
@@ -24,6 +27,56 @@ def _parse_kv(items: list[str], *, label: str) -> dict[str, str]:
     return out
 
 
+def _read_private_secret_text(path_str: str) -> str:
+    if path_str == "-":
+        return sys.stdin.read()
+    path = Path(path_str)
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise ValueError("secret file must be a regular non-symlink file")
+    if info.st_mode & 0o077:
+        raise PermissionError(f"secret file {path} must not be group/world accessible (chmod 600)")
+    return path.read_text(encoding="utf-8")
+
+
+def _resolve_gateway_token(args: argparse.Namespace) -> str:
+    if args.token_file is not None:
+        token = _read_private_secret_text(args.token_file).strip()
+        if not token:
+            raise ValueError("token file is empty")
+        return token
+    env_token = os.environ.get("ANEMONES_GATEWAY_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    if args.token:
+        return args.token
+    raise ValueError("gateway token required via --token-file, ANEMONES_GATEWAY_TOKEN, or --token")
+
+
+def _load_server_tokens(args: argparse.Namespace) -> dict[str, str]:
+    tokens = _parse_kv(args.token, label="token")
+    if args.tokens_file is not None:
+        raw = _read_private_secret_text(args.tokens_file)
+        stripped = raw.strip()
+        if stripped.startswith("{"):
+            loaded = json.loads(stripped)
+            if not isinstance(loaded, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in loaded.items()
+            ):
+                raise ValueError("tokens JSON file must map token strings to peer IDs")
+            tokens.update(loaded)
+        else:
+            lines = [
+                line.strip()
+                for line in raw.splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            tokens.update(_parse_kv(lines, label="tokens-file"))
+    if not tokens:
+        raise ValueError("at least one token must be configured via --tokens-file or --token")
+    return tokens
+
+
 def _gateway_client_ssl(cafile: str | None) -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=cafile) if cafile else None
 
@@ -34,7 +87,7 @@ def _cmd_fingerprint(args: argparse.Namespace) -> int:
 
 
 async def _cmd_server(args: argparse.Namespace) -> int:
-    tokens = _parse_kv(args.token, label="token")
+    tokens = _load_server_tokens(args)
     sessions: dict[str, SessionGrant] = {}
     for spec in args.session:
         parts = spec.split(":")
@@ -46,6 +99,8 @@ async def _cmd_server(args: argparse.Namespace) -> int:
     if args.cert and args.key:
         ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_ctx.load_cert_chain(args.cert, args.key)
+    elif not args.allow_insecure_ws:
+        raise ValueError("server requires --cert and --key for WSS (or --allow-insecure-ws for dev ws://)")
     cfg = GatewayServerConfig(host=args.host, port=args.port, tokens=tokens, sessions=sessions)
     async with GatewayServer(cfg, ssl_context=ssl_ctx) as srv:
         addr = srv.address
@@ -56,6 +111,7 @@ async def _cmd_server(args: argparse.Namespace) -> int:
 
 
 async def _cmd_agent(args: argparse.Namespace) -> int:
+    token = _resolve_gateway_token(args)
     export_host, export_port_str = args.target.rsplit(":", 1)
     target = ExportTarget(args.export_name, export_host, int(export_port_str))
     client_peer = PeerIdentity.from_pem_file(args.client_id, args.client_cert)
@@ -71,17 +127,19 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
     )
     agent = HostAgent(
         gateway_url=args.gateway,
-        gateway_token=args.token,
+        gateway_token=token,
         host_ssl_context=host_ctx,
         trusted_clients={args.client_id: client_peer},
         policy=policy,
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
+        allow_insecure_ws=args.allow_insecure_ws,
     )
     await agent.serve_session(args.session, expected_client_id=args.client_id)
     return 0
 
 
 async def _cmd_forward(args: argparse.Namespace) -> int:
+    token = _resolve_gateway_token(args)
     host_peer = PeerIdentity.from_pem_file(args.host_id, args.host_cert)
     client_ctx = build_mtls_context(
         server_side=False,
@@ -93,13 +151,14 @@ async def _cmd_forward(args: argparse.Namespace) -> int:
         listen_host=args.listen_host,
         listen_port=args.listen_port,
         gateway_url=args.gateway,
-        gateway_token=args.token,
+        gateway_token=token,
         session_id=args.session,
         export_name=args.export_name,
         client_ssl_context=client_ctx,
         trusted_hosts={args.host_id: host_peer},
         expected_host_id=args.host_id,
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
+        allow_insecure_ws=args.allow_insecure_ws,
     ) as listener:
         addr = listener.address
         print(f"anemones forwarding 127.0.0.1:{addr[1]} -> {args.host_id}:{args.export_name}", flush=True)
@@ -119,13 +178,16 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--port", type=int, default=8443)
     srv.add_argument("--cert", default=None)
     srv.add_argument("--key", default=None)
-    srv.add_argument("--token", action="append", default=[], help="TOKEN=PEER mapping")
+    srv.add_argument("--tokens-file", default=None, help="Private file (0600) or '-' with TOKEN=PEER lines or JSON")
+    srv.add_argument("--token", action="append", default=[], help="TOKEN=PEER mapping (prefer --tokens-file)")
     srv.add_argument("--session", action="append", default=[], help="SESSION_ID:CLIENT_PEER:HOST_PEER")
+    srv.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// server without TLS")
 
     ag = sub.add_parser("agent", help="Run a host agent serving one named TCP export session.")
     ag.add_argument("--gateway", required=True)
     ag.add_argument("--gateway-ca", default=None)
-    ag.add_argument("--token", required=True)
+    ag.add_argument("--token-file", default=None, help="Private file (0600) or '-' for stdin token")
+    ag.add_argument("--token", default=None, help="Gateway Bearer token (prefer --token-file or ANEMONES_GATEWAY_TOKEN)")
     ag.add_argument("--session", required=True)
     ag.add_argument("--cert", required=True)
     ag.add_argument("--key", required=True)
@@ -133,11 +195,13 @@ def build_parser() -> argparse.ArgumentParser:
     ag.add_argument("--client-cert", required=True)
     ag.add_argument("--export-name", required=True)
     ag.add_argument("--target", required=True, help="HOST:PORT")
+    ag.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
 
     fw = sub.add_parser("forward", help="Listen locally and forward one TCP connection to a host export.")
     fw.add_argument("--gateway", required=True)
     fw.add_argument("--gateway-ca", default=None)
-    fw.add_argument("--token", required=True)
+    fw.add_argument("--token-file", default=None, help="Private file (0600) or '-' for stdin token")
+    fw.add_argument("--token", default=None, help="Gateway Bearer token (prefer --token-file or ANEMONES_GATEWAY_TOKEN)")
     fw.add_argument("--session", required=True)
     fw.add_argument("--cert", required=True)
     fw.add_argument("--key", required=True)
@@ -146,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--export-name", required=True)
     fw.add_argument("--listen-host", default="127.0.0.1")
     fw.add_argument("--listen-port", type=int, default=0)
+    fw.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
 
     return parser
 

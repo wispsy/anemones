@@ -306,16 +306,14 @@ class TLSChannel:
             raise
 
     async def write(self, data: bytes, *, timeout: float = 10.0) -> None:
-        """Encrypt and transmit plaintext bytes over the mTLS channel."""
+        """Encrypt and transmit plaintext bytes atomically over the mTLS channel."""
         if not data:
             return
-        if self._closed:
-            raise CarrierError("tls_channel_closed")
-        offset = 0
-        while offset < len(data):
-            async with self._send_lock:
-                if self._closed:
-                    raise CarrierError("tls_channel_closed")
+        async with self._send_lock:
+            if self._closed:
+                raise CarrierError("tls_channel_closed")
+            offset = 0
+            while offset < len(data):
                 written = self._ssl_obj.write(data[offset : offset + 16_384])
                 offset += written
                 out = self._out_bio.read()

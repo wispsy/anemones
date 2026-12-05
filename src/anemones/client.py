@@ -150,6 +150,8 @@ class ForwardListener:
                 timeout=self._timeout,
             )
             await tunnel.bridge(reader, writer)
+        except (OSError, EOFError, TimeoutError, ssl.SSLError, ExportDeniedError):
+            pass
         finally:
             if tunnel is not None:
                 await tunnel.close()

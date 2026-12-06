@@ -61,6 +61,28 @@ anemones forward \
 
 Heartbeats default to `--heartbeat-interval 15.0` and `--heartbeat-timeout 5.0` (pass `--heartbeat-interval 0` to disable `PING`/`PONG` probes).
 
+## Persistent Registry & Discovery CLI
+
+Initialize a `DeviceRegistry` state directory, enroll devices via single-use signed tokens, register named resources, grant scoped access, and audit everything:
+
+```sh
+anemones registry --state-dir ./state init
+anemones registry --state-dir ./state enroll-token --device-id host-a --role host
+anemones registry --state-dir ./state enroll --token <ENROLL_TOKEN> --cert host.crt
+anemones registry --state-dir ./state resource-add --resource-id notes-1 --name notes --owner host-a --target 127.0.0.1:9002
+anemones registry --state-dir ./state grant --subject client-a --ref anemref://anemones/notes-1
+anemones registry --state-dir ./state session-add --session-id s1 --client client-a --host host-a
+anemones registry --state-dir ./state audit-verify
+```
+
+Point `server` and `agent` directly at `--registry ./state` so signed JWT admission, live certificate rotation, scoped grant enforcement, and immediate revocation run dynamically, or query authorized resources from a client:
+
+```sh
+anemones server --cert server.crt --key server.key --registry ./state
+anemones agent --gateway wss://127.0.0.1:8443/ --gateway-ca server.crt --registry ./state --host-id host-a --session s1 --cert host.crt --key host.key --persist
+anemones discover --gateway wss://127.0.0.1:8443/ --gateway-ca server.crt --token-file client-token.txt --session s1 --cert client.crt --key client.key --host-id host-a --host-cert host.crt --json
+```
+
 ## Further Reading
 
 - [Architecture and Security Boundaries](architecture.md)

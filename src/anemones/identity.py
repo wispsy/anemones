@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
-import hmac
 from pathlib import Path
 import ssl
+import time
+
+from auth_crypto import constant_time_equal
 
 _ALLOWED_ID_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
 _HEX_CHARS = frozenset("0123456789abcdef")
@@ -46,12 +48,43 @@ def load_cert_fingerprint(path: str | Path) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class CertBinding:
+    """Certificate fingerprint binding with optional PEM material and validity window."""
+
+    cert_sha256: str
+    cert_pem: str | None = field(default=None, repr=False)
+    activated_at: float | None = None
+    expires_at: float | None = None
+
+    def __post_init__(self) -> None:
+        normalized = self.cert_sha256.lower()
+        if len(normalized) != 64 or any(ch not in _HEX_CHARS for ch in normalized):
+            raise ValueError("cert_sha256 must be a 64-character SHA-256 hex digest")
+        object.__setattr__(self, "cert_sha256", normalized)
+        if self.cert_pem is not None:
+            actual = pem_cert_fingerprint(self.cert_pem)
+            if not constant_time_equal(actual, normalized):
+                raise ValueError("cert_pem does not match cert_sha256")
+        if self.expires_at is not None and self.activated_at is not None and self.expires_at <= self.activated_at:
+            raise ValueError("expires_at must be greater than activated_at")
+
+    def is_valid(self, now: float | None = None) -> bool:
+        check_time = time.time() if now is None else now
+        if self.activated_at is not None and check_time < self.activated_at:
+            return False
+        if self.expires_at is not None and check_time >= self.expires_at:
+            return False
+        return True
+
+
+@dataclass(frozen=True, slots=True)
 class PeerIdentity:
-    """Pre-provisioned device identity bound to an X.509 certificate fingerprint."""
+    """Provisioned device identity bound to one or more X.509 certificate fingerprints."""
 
     device_id: str
     cert_sha256: str
     cert_pem: str | None = field(default=None, repr=False)
+    alternate_fingerprints: tuple[CertBinding, ...] = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         validate_identifier(self.device_id, label="device_id")
@@ -61,8 +94,27 @@ class PeerIdentity:
         object.__setattr__(self, "cert_sha256", normalized)
         if self.cert_pem is not None:
             actual = pem_cert_fingerprint(self.cert_pem)
-            if not hmac.compare_digest(actual, normalized):
+            if not constant_time_equal(actual, normalized):
                 raise ValueError("cert_pem does not match cert_sha256")
+        object.__setattr__(self, "alternate_fingerprints", tuple(self.alternate_fingerprints))
+
+    def valid_cert_pems(self, *, now: float | None = None) -> tuple[str, ...]:
+        """Return all currently valid PEM certificates (primary + rotating grace certs)."""
+        pems: list[str] = []
+        if self.cert_pem:
+            pems.append(self.cert_pem)
+        for binding in self.alternate_fingerprints:
+            if binding.cert_pem and binding.is_valid(now=now) and binding.cert_pem not in pems:
+                pems.append(binding.cert_pem)
+        return tuple(pems)
+
+    def matches_fingerprint(self, actual_fp: str, *, now: float | None = None) -> bool:
+        """Check whether actual_fp matches the primary fingerprint or a non-expired alternate."""
+        matched = constant_time_equal(actual_fp, self.cert_sha256)
+        for binding in self.alternate_fingerprints:
+            if binding.is_valid(now=now) and constant_time_equal(actual_fp, binding.cert_sha256):
+                matched = True
+        return matched
 
     @classmethod
     def from_pem_file(cls, device_id: str, cert_path: str | Path) -> PeerIdentity:
@@ -114,7 +166,9 @@ def build_mtls_context(
     trusted_peers: Sequence[PeerIdentity],
 ) -> ssl.SSLContext:
     """Create a TLS 1.3 SSLContext pinning pre-provisioned peer certificates."""
-    pem_blocks = [peer.cert_pem for peer in trusted_peers if peer.cert_pem]
+    pem_blocks: list[str] = []
+    for peer in trusted_peers:
+        pem_blocks.extend(peer.valid_cert_pems())
     if not pem_blocks:
         raise ValueError("at least one trusted peer with cert_pem is required")
 
@@ -143,13 +197,13 @@ def authenticate_peer(
 
     if expected_device_id is not None:
         expected = trusted_peers.get(expected_device_id)
-        if expected is None or not hmac.compare_digest(actual_fp, expected.cert_sha256):
+        if expected is None or not expected.matches_fingerprint(actual_fp):
             raise AuthenticationError("untrusted_peer_certificate")
         return expected
 
     matched: PeerIdentity | None = None
     for peer in trusted_peers.values():
-        if hmac.compare_digest(actual_fp, peer.cert_sha256):
+        if peer.matches_fingerprint(actual_fp):
             matched = peer
     if matched is None:
         raise AuthenticationError("untrusted_peer_certificate")

@@ -1,6 +1,6 @@
 [project]
 name = "anemones"
-version = "0.2.2"
+version = "0.3.0"
 description = "First-party multi-mode remote access over serve-gateway."
 readme = "README.md"
 license = "MIT"
@@ -10,6 +10,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "auth-crypto>=0.1.0",
     "serve-asgi>=1.0.0",
     "serve-gateway>=1.0.0",
 ]

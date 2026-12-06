@@ -4,17 +4,28 @@ requires-python = ">=3.14"
 
 [[package]]
 name = "anemones"
-version = "0.2.2"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "auth-crypto" },
     { name = "serve-asgi" },
     { name = "serve-gateway" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "auth-crypto", specifier = ">=0.1.0" },
     { name = "serve-asgi", specifier = ">=1.0.0" },
     { name = "serve-gateway", specifier = ">=1.0.0" },
+]
+
+[[package]]
+name = "auth-crypto"
+version = "0.1.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/6e/afe4243e37e1f43e617fbd83811c3e76dcb3310ed9e44f8efedae6bc6e5a/auth_crypto-0.1.0.tar.gz", hash = "sha256:c4a2f27f11adb3014c0ed58bfcdcc25cef2a7557eda60d394dd19ca52b59db8b", size = 25519, upload-time = "2026-12-05T01:38:03.83Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/56/32/a584de2b85a922a93ef4cdef6d8025967efea39910926ab9b5213bb71883/auth_crypto-0.1.0-py3-none-any.whl", hash = "sha256:b13745976c9e295c75734bb5423e0a7686eb4fd775262942e667bb40aa2b1788", size = 19978, upload-time = "2026-12-05T01:38:02.853Z" },
 ]
 
 [[package]]

@@ -5,17 +5,18 @@
 - `transport/`: Structural `ChannelClient` / `ByteStream` contracts plus `SGW1Client` (`gateway_client.py`) and `PairedChannelCarrier` / `TLSChannel` (`tls_channel.py`).
 - `errors.py`: Typed exception separation (`SessionUnavailableError`, `StreamLimitError`, `StreamResetError`, `ExportDeniedError`, `ProtocolViolationError`).
 - `flow.py`: Close-aware `BoundedQueue` supporting durable EOF after buffered reads and immediate wakeup of blocked producers/consumers on failure.
-- `protocol.py` & `scheduler.py` & `stream.py` & `session.py`: `AMX1` framing + `MUX_SETTINGS` negotiation, deficit round-robin egress (`DRRScheduler`), monotonic stream IDs, concurrent `PING`/`PONG` tracking, and `MuxSession` / `MuxStream` (`anemones.mux` retained as compatibility facade).
+- `protocol.py` & `scheduler.py` & `stream.py` & `session.py`: `AMX1` framing + `MUX_SETTINGS` negotiation + `MUX_DISCOVER` capability queries, deficit round-robin egress (`DRRScheduler`), monotonic stream IDs, concurrent `PING`/`PONG` tracking, and `MuxSession` / `MuxStream` (`anemones.mux` retained as compatibility facade).
 - `bridge.py`: Activity-aware half-close and lifetime-bounded TCP-over-`MuxStream` bridging.
 - `reconnect.py`: Shared `RetryPolicy` exponential backoff + jitter used by `ForwardClient` and `HostAgent`.
-- `identity.py`, `client.py`, `agent.py`, `server.py`, `cli.py`: Device fingerprint pinning, authorization policy, and application composition.
+- `identity.py`, `resources.py`, `registry.py`, `audit.py`: `CertBinding` grace rotation, stable `ResourceReference` + `AccessGrant` catalog, `DeviceRegistry` (`auth-crypto` `Keyring`, enrollment/admission JWTs, live revocation propagation), and canonical hash-chained / HMAC-signed `AuditLog`.
+- `client.py`, `agent.py`, `server.py`, `cli.py`: Application composition integrating live registry auth, discovery, and revocation.
 
 ## Key Invariants
 
-1. **Three independent authorization checks:**
-   - *Gateway transport admission:* Bearer token in `authenticate(scope)` plus directional channel authorization (`c2h` vs `h2c`) in `GatewayApp.authorize`.
-   - *Peer mTLS identity:* TLS 1.3 `CERT_REQUIRED` verified against pre-provisioned peer certificates and pinned by SHA-256 of `getpeercert(binary_form=True)`.
-   - *Host export grant:* `HostPolicy.authorize_export(device_id, export_name)` resolves an explicit local `(host, port)` target only when `device_id` is granted `export_name`. Denying one stream sends `MUX_OPEN_ERR` without tearing down sibling streams or the session.
+1. **Three independent authorization checks + live revocation:**
+   - *Gateway transport admission:* Static Bearer token or `auth-crypto` `HS256` admission JWT verified by `DeviceRegistry.verify_gateway_token` plus directional channel authorization (`c2h` vs `h2c`) enforced live in `GatewayApp.authorize`.
+   - *Peer mTLS identity:* TLS 1.3 `CERT_REQUIRED` verified against non-revoked active/grace `CertBinding`s pinned by SHA-256 of `getpeercert(binary_form=True)`.
+   - *Host resource grant & redacted discovery:* `DeviceRegistry.authorize_access` (or `HostPolicy.authorize_export`) resolves internal target locators only when subject, host, resource, and non-revoked/unexpired `AccessGrant` align. `MUX_DISCOVER` returns only authorized `ResourceDescriptor`s (never internal target hosts/ports), and revoking a device, grant, or session cuts off active tunnels/streams immediately.
 
 2. **Transport security defaults:**
    `SGW1Client.connect`, `GatewayServer`, and `anemones server` require TLS (`wss://` / `ssl_context`) by default. Plaintext `ws://` requires explicit `allow_insecure_ws=True` / `--allow-insecure-ws`.

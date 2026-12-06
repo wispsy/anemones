@@ -24,6 +24,8 @@ from .protocol import (
     DEFAULT_MAX_STREAMS,
 )
 from .reconnect import RetryPolicy
+from .registry import DeviceRegistry
+from .resources import ResourceDescriptor
 from .session import MuxSession
 from .stream import MuxStream
 from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
@@ -54,11 +56,13 @@ class ForwardClient:
         self,
         *,
         gateway_url: str,
-        gateway_token: str,
+        gateway_token: str | None = None,
         session_id: str,
         client_ssl_context: ssl.SSLContext,
-        trusted_hosts: Mapping[str, PeerIdentity],
+        trusted_hosts: Mapping[str, PeerIdentity] | None = None,
         expected_host_id: str,
+        registry: DeviceRegistry | None = None,
+        client_device_id: str | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
         timeout: float = 10.0,
         allow_insecure_ws: bool = False,
@@ -70,12 +74,18 @@ class ForwardClient:
         max_backoff: float = 5.0,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
+        if registry is None and (gateway_token is None or trusted_hosts is None):
+            raise ValueError("ForwardClient requires either registry or (gateway_token, trusted_hosts)")
+        if gateway_token is None and (registry is None or client_device_id is None):
+            raise ValueError("client_device_id is required when minting gateway tokens from registry")
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
         self._session_id = session_id
         self._client_ssl_context = client_ssl_context
-        self._trusted_hosts = dict(trusted_hosts)
+        self._trusted_hosts = dict(trusted_hosts) if trusted_hosts is not None else {}
         self._expected_host_id = expected_host_id
+        self._registry = registry
+        self._client_device_id = client_device_id
         self._gateway_ssl_context = gateway_ssl_context
         self._timeout = timeout
         self._allow_insecure_ws = allow_insecure_ws
@@ -103,10 +113,24 @@ class ForwardClient:
                 logger.exception("on_error callback failed")
 
     async def _connect_once(self) -> MuxSession:
+        token = (
+            self._gateway_token
+            if self._gateway_token is not None
+            else self._registry.issue_gateway_token(self._client_device_id, self._session_id)  # type: ignore[union-attr, arg-type]
+        )
+        trusted_hosts = (
+            self._registry.trusted_peers(role="host")
+            if self._registry is not None
+            else self._trusted_hosts
+        )
+        if self._registry is not None:
+            for did, peer in self._trusted_hosts.items():
+                if self._registry.get_device(did) is None:
+                    trusted_hosts.setdefault(did, peer)
         sgw = await SGW1Client.connect(
             self._gateway_url,
             ssl_context=self._gateway_ssl_context,
-            headers={"Authorization": f"Bearer {self._gateway_token}"},
+            headers={"Authorization": f"Bearer {token}"},
             connect_timeout=self._timeout,
             allow_insecure_ws=self._allow_insecure_ws,
         )
@@ -119,7 +143,7 @@ class ForwardClient:
         mux: MuxSession | None = None
         try:
             await tls.handshake(
-                self._trusted_hosts,
+                trusted_hosts,
                 expected_device_id=self._expected_host_id,
                 timeout=self._timeout,
             )
@@ -180,7 +204,8 @@ class ForwardClient:
                     EOFError,
                     TimeoutError,
                     ssl.SSLError,
-                    GatewayClosedError,
+                    PermissionError,
+                    GatewayClientError,
                     ProtocolViolationError,
                     SessionUnavailableError,
                 ) as exc:
@@ -231,6 +256,29 @@ class ForwardClient:
                         if not self._auto_reconnect or not mux.is_closed:
                             raise
                         self._ready.clear()
+                if not self._auto_reconnect:
+                    raise self._connect_error or CarrierError("forward_client_not_connected")
+                if self._mux is None or self._mux.is_closed:
+                    self._ready.clear()
+                    await self._ready.wait()
+                    if self._mux is None and self._connect_error is not None and not self._auto_reconnect:
+                        raise self._connect_error
+        raise CarrierError("forward_client_closed")
+
+    async def discover_resources(self, *, timeout: float | None = None) -> tuple[ResourceDescriptor, ...]:
+        """Discover named host resources authorized for this authenticated client."""
+        effective_timeout = self._timeout if timeout is None else timeout
+        async with asyncio.timeout(effective_timeout):
+            while not self._stop.is_set():
+                mux = self._mux
+                if mux is not None and not mux.is_closed:
+                    try:
+                        return await mux.discover_resources(timeout=effective_timeout)
+                    except SessionUnavailableError:
+                        if not self._auto_reconnect:
+                            raise
+                        if mux.is_closed:
+                            self._ready.clear()
                 if not self._auto_reconnect:
                     raise self._connect_error or CarrierError("forward_client_not_connected")
                 if self._mux is None or self._mux.is_closed:
@@ -312,11 +360,13 @@ class ForwardListener:
         export_name: str | None = None,
         forwards: Sequence[ForwardSpec] | None = None,
         gateway_url: str,
-        gateway_token: str,
+        gateway_token: str | None = None,
         session_id: str,
         client_ssl_context: ssl.SSLContext,
-        trusted_hosts: Mapping[str, PeerIdentity],
+        trusted_hosts: Mapping[str, PeerIdentity] | None = None,
         expected_host_id: str,
+        registry: DeviceRegistry | None = None,
+        client_device_id: str | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
         timeout: float = 10.0,
         allow_insecure_ws: bool = False,
@@ -345,6 +395,8 @@ class ForwardListener:
             client_ssl_context=client_ssl_context,
             trusted_hosts=trusted_hosts,
             expected_host_id=expected_host_id,
+            registry=registry,
+            client_device_id=client_device_id,
             gateway_ssl_context=gateway_ssl_context,
             timeout=timeout,
             allow_insecure_ws=allow_insecure_ws,

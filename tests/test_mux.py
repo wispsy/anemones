@@ -12,6 +12,7 @@ from anemones.mux import (
     MUX_MAGIC,
     MuxSession,
     MuxStream,
+    StreamLimitError,
     StreamProtocolError,
     StreamResetError,
 )
@@ -135,9 +136,9 @@ class MuxTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(server_mux.start(), client_mux.start())
         try:
             s1 = await client_mux.open_stream("echo")
-            with self.assertRaises(ExportDeniedError) as exc:
+            with self.assertRaises(StreamLimitError) as exc:
                 await client_mux.open_stream("echo")
-            self.assertEqual(exc.exception.reason, "stream_limit")
+            self.assertIn("stream_limit", str(exc.exception))
 
             # Exceed s1's 512-byte recv_window without draining on server
             await client_mux._enqueue_data(s1.stream_id, MUX_DATA, b"x" * 600)

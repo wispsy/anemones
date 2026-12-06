@@ -1,23 +1,14 @@
 # Architecture & Security Boundaries
 
-## Layered Design
+## Package Layout
 
-```text
-Local TCP Socket(s) <--> ForwardListener / HostAgent (Named Export Grants)
-                             │
-                         MuxSession + MuxStream (AMX1)
-                         (stream_id mux, PING/PONG heartbeats,
-                          per-stream recv_window & half-close deadlines)
-                             │
-                         TLSChannel (TLS 1.3 mTLS via ssl.SSLObject + MemoryBIO)
-                             │
-                         PairedChannelCarrier
-                         (READY barrier, seq, consumption-coupled credits)
-                             │
-                         SGW1Client (RFC 6455 WSS-by-default + serve-gateway.v1.binary)
-                             │
-                         GatewayServer (serve-asgi Server + serve-gateway.GatewayApp)
-```
+- `transport/`: Structural `ChannelClient` / `ByteStream` contracts plus `SGW1Client` (`gateway_client.py`) and `PairedChannelCarrier` / `TLSChannel` (`tls_channel.py`).
+- `errors.py`: Typed exception separation (`SessionUnavailableError`, `StreamLimitError`, `StreamResetError`, `ExportDeniedError`, `ProtocolViolationError`).
+- `flow.py`: Close-aware `BoundedQueue` supporting durable EOF after buffered reads and immediate wakeup of blocked producers/consumers on failure.
+- `protocol.py` & `stream.py` & `session.py`: `AMX1` framing, monotonic stream IDs, concurrent `PING`/`PONG` tracking, and `MuxSession` / `MuxStream` (`anemones.mux` retained as compatibility facade).
+- `bridge.py`: Activity-aware half-close and lifetime-bounded TCP-over-`MuxStream` bridging.
+- `reconnect.py`: Shared `RetryPolicy` exponential backoff + jitter used by `ForwardClient` and `HostAgent`.
+- `identity.py`, `client.py`, `agent.py`, `server.py`, `cli.py`: Device fingerprint pinning, authorization policy, and application composition.
 
 ## Key Invariants
 
@@ -27,14 +18,12 @@ Local TCP Socket(s) <--> ForwardListener / HostAgent (Named Export Grants)
    - *Host export grant:* `HostPolicy.authorize_export(device_id, export_name)` resolves an explicit local `(host, port)` target only when `device_id` is granted `export_name`. Denying one stream sends `MUX_OPEN_ERR` without tearing down sibling streams or the session.
 
 2. **Transport security defaults:**
-   `SGW1Client.connect` and `anemones server` require TLS (`wss://` / `--cert` + `--key`) by default. Plaintext `ws://` requires an explicit `allow_insecure_ws=True` / `--allow-insecure-ws` development opt-in.
+   `SGW1Client.connect`, `GatewayServer`, and `anemones server` require TLS (`wss://` / `ssl_context`) by default. Plaintext `ws://` requires explicit `allow_insecure_ws=True` / `--allow-insecure-ws`.
 
-3. **Pre-TLS readiness & fail-closed carrier:**
-   `GatewayApp` reports `published` with `overflow: false` even when no subscriber is attached yet. `PairedChannelCarrier.wait_ready()` confirms both subscriptions and exchanges `READY` beacons before feeding TLS handshake bytes. Any sequence gap, carrier overflow, uncredited frame overrun, pump error/timeout, or WebSocket disconnect fails closed and wakes all blocked readers and writers.
+3. **Pre-TLS readiness, durable EOF, & fail-closed carrier:**
+   `GatewayApp` reports `published` with `overflow: false` even when no subscriber is attached yet. `PairedChannelCarrier.wait_ready()` confirms both subscriptions and exchanges `READY` beacons before feeding TLS handshake bytes. `BoundedQueue` ensures remote EOF (`MUX_CLOSE`) is preserved durably even when the receive queue is full, and session termination immediately wakes all blocked senders and readers.
 
-4. **Two-level backpressure & stream isolation:**
-   - *Carrier credits* are replenished only when `recv_tls()` consumes ciphertext from the bounded inbox (`window_frames = 6`), keeping `Gateway` queue pressure well below `queue_size = 16`.
-   - *Per-stream windows* (`MuxStream`) validate both sender and receiver windows (`StreamProtocolError` + `MUX_RESET` on overrun) and buffer into bounded per-stream queues so a slow local TCP socket never blocks `MuxSession._reader_loop` or sibling streams.
-
-5. **Heartbeats & reconnection semantics:**
-   `MuxSession` sends periodic `MUX_PING` nonces and aborts if `MUX_PONG` misses `heartbeat_timeout`. In persistent mode, `ForwardClient` and `HostAgent.serve_forever` reconnect automatically with bounded exponential backoff + jitter; active TCP streams close cleanly on drop rather than replaying mid-stream bytes across sessions.
+4. **Two-level backpressure, stream admission, & activity-aware half-close:**
+   - *Carrier credits* replenish only when `recv_tls()` consumes ciphertext (`window_frames = 6`).
+   - *Stream admission & windows* enforce `max_streams` at both `ForwardListener` accept and `MuxSession`, separate `StreamLimitError` from `SessionUnavailableError` so stream capacity exhaustion never triggers reconnect loops, and reset streams whose `recv_window` is overrun.
+   - *Active half-close* keeps a half-closed transfer alive as long as bytes continue moving within `half_close_idle_timeout`.

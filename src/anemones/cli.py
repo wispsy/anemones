@@ -145,7 +145,7 @@ async def _cmd_server(args: argparse.Namespace) -> int:
     elif not args.allow_insecure_ws:
         raise ValueError("server requires --cert and --key for WSS (or --allow-insecure-ws for dev ws://)")
     cfg = GatewayServerConfig(host=args.host, port=args.port, tokens=tokens, sessions=sessions)
-    async with GatewayServer(cfg, ssl_context=ssl_ctx) as srv:
+    async with GatewayServer(cfg, ssl_context=ssl_ctx, allow_insecure_ws=args.allow_insecure_ws) as srv:
         addr = srv.address
         scheme = "wss" if ssl_ctx else "ws"
         print(f"anemones gateway listening on {scheme}://{addr[0]}:{addr[1]}/", flush=True)

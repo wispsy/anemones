@@ -114,7 +114,12 @@ class GatewayServer:
         *,
         ssl_context: ssl.SSLContext | None = None,
         asgi_config: AsgiConfig | None = None,
+        allow_insecure_ws: bool = False,
     ) -> None:
+        if ssl_context is None and not allow_insecure_ws:
+            raise ValueError(
+                "GatewayServer requires ssl_context for WSS (pass allow_insecure_ws=True for plaintext ws://)"
+            )
         self.config = config
         self.app = create_gateway_app(config)
         effective_asgi = asgi_config or AsgiConfig(

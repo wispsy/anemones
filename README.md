@@ -10,17 +10,16 @@ First-party, self-hosted, peer-authenticated remote access and resource connecti
 
 Requires Python >=3.14. Runtime dependencies are strictly first-party Wispsy packages (`serve-gateway`, `serve-asgi`) and Python's standard library / platform TLS (`ssl.SSLObject` + `MemoryBIO`), with **zero third-party runtime dependencies**.
 
-## Current Release (v0.2.0)
+## Current Release (v0.2.1)
 
-- **Multiplexed `AMX1` sessions** (`anemones.mux.MuxSession`, `anemones.mux.MuxStream`): concurrent independent streams (`OPEN`, `OPEN_OK`, `OPEN_ERR`, `DATA`, `CREDIT`, `CLOSE`, `RESET`) over one mTLS session, with bounded stream limits, per-stream receive-window enforcement, and `PING`/`PONG` heartbeats.
-- **Persistent auto-reconnecting client & host agent** (`anemones.client.ForwardClient`, `anemones.client.ForwardListener`, `anemones.agent.HostAgent`): eager persistent tunnels with bounded exponential backoff + jitter reconnection, closing active TCP streams on drop while transparently re-establishing new sessions.
-- **Multi-export forwarding** (`--export NAME=HOST:PORT`, `--forward EXPORT=PORT`): share one mTLS + `SGW1` gateway session across multiple named local ports and concurrent TCP connections.
-- **Hardened `SGW1` + mTLS 1.3 transport** (`anemones.gateway_client.SGW1Client`, `anemones.tls_channel.TLSChannel`, `anemones.identity`): `wss://` required by default, consumption-coupled carrier credits, and pre-provisioned DER SHA-256 certificate fingerprint pinning.
+- **Multiplexed `AMX1` sessions** (`anemones.session.MuxSession`, `anemones.stream.MuxStream`, facade `anemones.mux`): concurrent independent streams with monotonic stream IDs, bounded `BoundedQueue` EOF/close wakeups, per-stream receive-window enforcement, activity-aware half-close, and concurrent-safe `PING`/`PONG` heartbeats.
+- **Persistent auto-reconnecting client & host agent** (`anemones.client.ForwardClient`, `anemones.client.ForwardListener`, `anemones.agent.HostAgent`): eager or background-retried (`wait_connected=False`) persistent tunnels using shared `RetryPolicy` exponential backoff + jitter, typed error separation (`StreamLimitError` vs `SessionUnavailableError`), admission-bounded listeners, and immediate target-dial cancellation on reset.
+- **Multi-export forwarding & hardened `SGW1` + mTLS 1.3** (`--export NAME=HOST:PORT`, `--forward EXPORT=PORT`): `wss://` required by default on both `SGW1Client` and `GatewayServer`, consumption-coupled carrier credits, and pre-provisioned DER SHA-256 certificate fingerprint pinning.
 
 ## Install & Development
 
 ```sh
-python -m pip install anemones==0.2.0
+python -m pip install anemones==0.2.1
 ```
 
 For source development:
@@ -34,7 +33,9 @@ uv run --locked python -W error -m unittest discover -s tests -v
 ## Roadmap
 
 - **0.1.x — Protocol hardening:** WSS default, consumption-coupled credits, receive-window validation, half-close deadlines, protected token inputs, WebSocket conformance. *(Done)*
-- **0.2.0 — Persistent remote access:** `AMX1` multi-stream multiplexing, concurrent multi-export forwarding, `PING`/`PONG` heartbeats, eager persistent tunnels with auto-reconnect. *(Current)*
+- **0.2.0 — Persistent remote access:** `AMX1` multi-stream multiplexing, concurrent multi-export forwarding, `PING`/`PONG` heartbeats, eager persistent tunnels with auto-reconnect. *(Done)*
+- **0.2.1 — Concurrency & lifecycle hardening:** Modular `protocol`/`session`/`stream`/`flow`/`bridge`/`reconnect` layout, `BoundedQueue` EOF/close wakeups, typed `StreamLimitError`/`SessionUnavailableError`, activity-aware half-close, `GatewayServer` WSS enforcement. *(Current)*
+- **0.2.2 — Performance & fair scheduling:** Deficit round-robin stream scheduling, limits negotiation, extended WebSocket conformance, and sustained stress qualification.
 - **0.3.0 — Device & resource management:** Persistent device registry, enrollment/rotation, revocation, named resource discovery, audit records.
 - **0.4.0 — Multi-mode connectivity:** Direct connections, TURN relay fallback, WebRTC/ICE (`SignalingApp` + `TurnServer`), optional authorized SOCKS5.
 - **0.5.0 — Native Wispsy integrations:** `clownfish` remote terminals, `hidden-moves` capability access, `serve-runner` supervision, `hypnosis` workers.

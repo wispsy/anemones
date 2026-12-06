@@ -1,6 +1,6 @@
 # Anemones Documentation
 
-Anemones layers peer-authenticated, end-to-end encrypted remote access on top of `serve-gateway` and `serve-asgi`.
+Anemones layers peer-authenticated, end-to-end encrypted, multiplexed remote access on top of `serve-gateway` and `serve-asgi`.
 
 ## CLI Quickstart
 
@@ -33,7 +33,7 @@ anemones server \
   --session s1:client-a:host-a
 ```
 
-Run a host agent exporting a single named local TCP target (defaults to `--once`; pass `--persist` to keep serving sequential sessions):
+Run a persistent host agent exporting multiple named local TCP targets over one multiplexed session:
 
 ```sh
 anemones agent \
@@ -41,11 +41,12 @@ anemones agent \
   --token-file host-token.txt --session s1 \
   --cert host.crt --key host.key \
   --client-id client-a --client-cert client.crt \
-  --export-name echo --target 127.0.0.1:9001 \
+  --export echo=127.0.0.1:9001 \
+  --export notes=127.0.0.1:9002 \
   --persist
 ```
 
-Forward a local client port to that named export (`--once` exits after the connection finishes; pass `--persist` for sequential re-connections):
+Forward local ports over one eager, auto-reconnecting persistent mTLS session (`--once` exits after one connection; `--persist` serves concurrent connections and reconnects automatically):
 
 ```sh
 anemones forward \
@@ -53,9 +54,12 @@ anemones forward \
   --token-file client-token.txt --session s1 \
   --cert client.crt --key client.key \
   --host-id host-a --host-cert host.crt \
-  --export-name echo --listen-port 19001 \
-  --once
+  --forward echo=19001 \
+  --forward notes=19002 \
+  --persist
 ```
+
+Heartbeats default to `--heartbeat-interval 15.0` and `--heartbeat-timeout 5.0` (pass `--heartbeat-interval 0` to disable `PING`/`PONG` probes).
 
 ## Further Reading
 

@@ -1,41 +1,246 @@
-"""Client connector opening mTLS forward tunnels to a host export via SGW1."""
+"""Persistent multiplexed client and local TCP forward listeners."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import random
 import ssl
 
-from .gateway_client import GatewayClientError, SGW1Client
-from .identity import PeerIdentity
-from .stream import (
-    FRAME_OPEN,
-    FRAME_OPEN_ERR,
-    FRAME_OPEN_OK,
+from .gateway_client import GatewayClientError, GatewayClosedError, SGW1Client
+from .identity import PeerIdentity, validate_identifier
+from .mux import (
+    DEFAULT_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_TIMEOUT,
+    DEFAULT_MAX_STREAMS,
     ExportDeniedError,
-    FrameCodec,
+    MuxSession,
+    MuxStream,
     StreamProtocolError,
-    bridge_tcp_over_tls,
+    StreamResetError,
+    bridge_stream_with_tcp,
 )
-from .tls_channel import PairedChannelCarrier, TLSChannel
+from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardSpec:
+    """Mapping from a local TCP listen address to a named remote host export."""
+
+    export_name: str
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 0
+
+    def __post_init__(self) -> None:
+        validate_identifier(self.export_name, label="export_name")
+        if not isinstance(self.listen_host, str) or not self.listen_host:
+            raise ValueError("listen_host must be non-empty")
+        if type(self.listen_port) is not int or not 0 <= self.listen_port <= 65535:
+            raise ValueError("listen_port must be between 0 and 65535")
+
+
+class ForwardClient:
+    """Eager, auto-reconnecting multiplexed mTLS client over SGW1."""
+
+    def __init__(
+        self,
+        *,
+        gateway_url: str,
+        gateway_token: str,
+        session_id: str,
+        client_ssl_context: ssl.SSLContext,
+        trusted_hosts: Mapping[str, PeerIdentity],
+        expected_host_id: str,
+        gateway_ssl_context: ssl.SSLContext | None = None,
+        timeout: float = 10.0,
+        allow_insecure_ws: bool = False,
+        auto_reconnect: bool = True,
+        max_streams: int = DEFAULT_MAX_STREAMS,
+        heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
+        initial_backoff: float = 0.05,
+        max_backoff: float = 5.0,
+    ) -> None:
+        self._gateway_url = gateway_url
+        self._gateway_token = gateway_token
+        self._session_id = session_id
+        self._client_ssl_context = client_ssl_context
+        self._trusted_hosts = dict(trusted_hosts)
+        self._expected_host_id = expected_host_id
+        self._gateway_ssl_context = gateway_ssl_context
+        self._timeout = timeout
+        self._allow_insecure_ws = allow_insecure_ws
+        self._auto_reconnect = auto_reconnect
+        self._max_streams = max_streams
+        self._heartbeat_interval = heartbeat_interval
+        self._heartbeat_timeout = heartbeat_timeout
+        self._initial_backoff = initial_backoff
+        self._max_backoff = max_backoff
+
+        self._sgw: SGW1Client | None = None
+        self._tls: TLSChannel | None = None
+        self._mux: MuxSession | None = None
+        self._ready = asyncio.Event()
+        self._stop = asyncio.Event()
+        self._maintain_task: asyncio.Task[None] | None = None
+        self._connect_error: BaseException | None = None
+
+    async def _connect_once(self) -> MuxSession:
+        sgw = await SGW1Client.connect(
+            self._gateway_url,
+            ssl_context=self._gateway_ssl_context,
+            headers={"Authorization": f"Bearer {self._gateway_token}"},
+            connect_timeout=self._timeout,
+            allow_insecure_ws=self._allow_insecure_ws,
+        )
+        carrier = PairedChannelCarrier(
+            sgw,
+            send_channel=f"anem.{self._session_id}.c2h",
+            recv_channel=f"anem.{self._session_id}.h2c",
+        )
+        tls = TLSChannel(carrier, self._client_ssl_context, server_side=False)
+        mux: MuxSession | None = None
+        try:
+            await tls.handshake(
+                self._trusted_hosts,
+                expected_device_id=self._expected_host_id,
+                timeout=self._timeout,
+            )
+            mux = MuxSession(
+                tls,
+                server_side=False,
+                max_streams=self._max_streams,
+                heartbeat_interval=self._heartbeat_interval,
+                heartbeat_timeout=self._heartbeat_timeout,
+            )
+            await mux.start(timeout=self._timeout)
+        except BaseException:
+            if mux is not None:
+                await mux.close(notify_peer=True)
+            else:
+                await tls.close(notify_peer=True)
+            await sgw.close()
+            raise
+        self._sgw = sgw
+        self._tls = tls
+        self._mux = mux
+        self._connect_error = None
+        self._ready.set()
+        return mux
+
+    async def _teardown_current(self) -> None:
+        self._ready.clear()
+        mux, tls, sgw = self._mux, self._tls, self._sgw
+        self._mux = self._tls = self._sgw = None
+        if mux is not None:
+            await mux.close(notify_peer=True)
+        elif tls is not None:
+            await tls.close(notify_peer=True)
+        if sgw is not None:
+            await sgw.close()
+
+    async def _maintain_loop(self) -> None:
+        backoff = self._initial_backoff
+        try:
+            while not self._stop.is_set():
+                mux = self._mux
+                if mux is not None and not mux.is_closed:
+                    await mux.wait_closed()
+                    await self._teardown_current()
+                    if not self._auto_reconnect or self._stop.is_set():
+                        return
+                    backoff = self._initial_backoff
+                try:
+                    await self._connect_once()
+                    backoff = self._initial_backoff
+                except (
+                    OSError,
+                    EOFError,
+                    TimeoutError,
+                    ssl.SSLError,
+                    GatewayClosedError,
+                    StreamProtocolError,
+                    CarrierError,
+                ) as exc:
+                    self._connect_error = exc
+                    if not self._auto_reconnect or self._stop.is_set():
+                        self._ready.set()
+                        return
+                    jitter = random.uniform(0.0, backoff * 0.25)
+                    delay = min(self._max_backoff, backoff + jitter)
+                    backoff = min(self._max_backoff, backoff * 2.0)
+                    try:
+                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                        return
+                    except TimeoutError:
+                        pass
+                except BaseException as exc:
+                    self._connect_error = exc
+                    self._ready.set()
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def start(self, *, wait_connected: bool = True, timeout: float | None = None) -> None:
+        """Connect eagerly to the host over the gateway and start maintenance."""
+        effective_timeout = self._timeout if timeout is None else timeout
+        await self._connect_once()
+        if self._auto_reconnect:
+            self._maintain_task = asyncio.create_task(self._maintain_loop())
+        if wait_connected:
+            async with asyncio.timeout(effective_timeout):
+                await self._ready.wait()
+            if self._mux is None and self._connect_error is not None:
+                raise self._connect_error
+
+    async def open_stream(self, export_name: str, *, timeout: float | None = None) -> MuxStream:
+        """Open a multiplexed stream to export_name, waiting for reconnect if needed."""
+        effective_timeout = self._timeout if timeout is None else timeout
+        async with asyncio.timeout(effective_timeout):
+            while not self._stop.is_set():
+                mux = self._mux
+                if mux is not None and not mux.is_closed:
+                    try:
+                        return await mux.open_stream(export_name, timeout=effective_timeout)
+                    except (CarrierError, StreamResetError, StreamProtocolError):
+                        if not self._auto_reconnect:
+                            raise
+                        await self._ready.wait()
+                        continue
+                if not self._auto_reconnect:
+                    raise self._connect_error or CarrierError("forward_client_not_connected")
+                self._ready.clear()
+                if self._mux is not None and not self._mux.is_closed:
+                    continue
+                await self._ready.wait()
+                if self._mux is None and self._connect_error is not None and not self._auto_reconnect:
+                    raise self._connect_error
+        raise CarrierError("forward_client_closed")
+
+    async def close(self) -> None:
+        """Stop reconnection and close the active multiplexed tunnel."""
+        self._stop.set()
+        self._ready.set()
+        if self._maintain_task is not None and not self._maintain_task.done():
+            self._maintain_task.cancel()
+            await asyncio.gather(self._maintain_task, return_exceptions=True)
+        await self._teardown_current()
 
 
 class ForwardTunnel:
-    """Active client-side mTLS forward tunnel bound to a host export."""
+    """Convenience handle for a single programmatic open_forward_tunnel() stream."""
 
-    def __init__(self, sgw_client: SGW1Client, tls: TLSChannel, codec: FrameCodec) -> None:
-        self._sgw = sgw_client
-        self._tls = tls
-        self.codec = codec
+    def __init__(self, client: ForwardClient, stream: MuxStream) -> None:
+        self._client = client
+        self.stream = stream
 
     async def bridge(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        """Bridge a local TCP connection through this forward tunnel."""
-        await bridge_tcp_over_tls(self.codec, reader, writer)
+        await bridge_stream_with_tcp(self.stream, reader, writer)
 
     async def close(self) -> None:
-        """Close the TLS session and underlying SGW1 WebSocket."""
-        await self._tls.close(notify_peer=True)
-        await self._sgw.close()
+        await self.stream.close_write()
+        await self._client.close()
 
 
 async def open_forward_tunnel(
@@ -51,53 +256,42 @@ async def open_forward_tunnel(
     timeout: float = 10.0,
     allow_insecure_ws: bool = False,
 ) -> ForwardTunnel:
-    """Connect to the gateway, authenticate host mTLS, and open a named export stream."""
-    sgw = await SGW1Client.connect(
-        gateway_url,
-        ssl_context=gateway_ssl_context,
-        headers={"Authorization": f"Bearer {gateway_token}"},
-        connect_timeout=timeout,
+    """Connect to the gateway, authenticate host mTLS, and open one named export stream."""
+    client = ForwardClient(
+        gateway_url=gateway_url,
+        gateway_token=gateway_token,
+        session_id=session_id,
+        client_ssl_context=client_ssl_context,
+        trusted_hosts=trusted_hosts,
+        expected_host_id=expected_host_id,
+        gateway_ssl_context=gateway_ssl_context,
+        timeout=timeout,
         allow_insecure_ws=allow_insecure_ws,
+        auto_reconnect=False,
+        heartbeat_interval=None,
     )
-    carrier = PairedChannelCarrier(
-        sgw,
-        send_channel=f"anem.{session_id}.c2h",
-        recv_channel=f"anem.{session_id}.h2c",
-    )
-    tls = TLSChannel(carrier, client_ssl_context, server_side=False)
+    await client.start(timeout=timeout)
     try:
-        await tls.handshake(
-            trusted_hosts,
-            expected_device_id=expected_host_id,
-            timeout=timeout,
-        )
-        codec = FrameCodec(tls)
-        await codec.send_frame(FRAME_OPEN, export_name.encode("utf-8"), timeout=timeout)
-        reply_type, reply_payload = await codec.recv_frame(timeout=timeout)
-        if reply_type == FRAME_OPEN_ERR:
-            reason = reply_payload.decode("utf-8", errors="replace") or "denied"
-            raise ExportDeniedError(reason)
-        if reply_type != FRAME_OPEN_OK:
-            raise StreamProtocolError(f"unexpected OPEN reply frame {reply_type}")
-        return ForwardTunnel(sgw, tls, codec)
+        stream = await client.open_stream(export_name, timeout=timeout)
+        return ForwardTunnel(client, stream)
     except BaseException:
-        await tls.close(notify_peer=True)
-        await sgw.close()
+        await client.close()
         raise
 
 
 class ForwardListener:
-    """Local TCP listener forwarding an accepted socket to a named remote export."""
+    """Local TCP listener(s) sharing one eager persistent multiplexed tunnel."""
 
     def __init__(
         self,
         *,
         listen_host: str = "127.0.0.1",
         listen_port: int = 0,
+        export_name: str | None = None,
+        forwards: Sequence[ForwardSpec] | None = None,
         gateway_url: str,
         gateway_token: str,
         session_id: str,
-        export_name: str,
         client_ssl_context: ssl.SSLContext,
         trusted_hosts: Mapping[str, PeerIdentity],
         expected_host_id: str,
@@ -105,67 +299,103 @@ class ForwardListener:
         timeout: float = 10.0,
         allow_insecure_ws: bool = False,
         once: bool = True,
+        max_streams: int = DEFAULT_MAX_STREAMS,
+        heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
     ) -> None:
-        self._listen_host = listen_host
-        self._listen_port = listen_port
-        self._gateway_url = gateway_url
-        self._gateway_token = gateway_token
-        self._session_id = session_id
-        self._export_name = export_name
-        self._client_ssl_context = client_ssl_context
-        self._trusted_hosts = dict(trusted_hosts)
-        self._expected_host_id = expected_host_id
-        self._gateway_ssl_context = gateway_ssl_context
-        self._timeout = timeout
-        self._allow_insecure_ws = allow_insecure_ws
+        if forwards is not None:
+            if not forwards:
+                raise ValueError("forwards must not be empty")
+            self._specs = tuple(forwards)
+        elif export_name is not None:
+            self._specs = (ForwardSpec(export_name=export_name, listen_host=listen_host, listen_port=listen_port),)
+        else:
+            raise ValueError("either export_name or forwards must be provided")
+
         self._once = once
-        self._server: asyncio.Server | None = None
-        self._active_task: asyncio.Task[None] | None = None
+        self._client = ForwardClient(
+            gateway_url=gateway_url,
+            gateway_token=gateway_token,
+            session_id=session_id,
+            client_ssl_context=client_ssl_context,
+            trusted_hosts=trusted_hosts,
+            expected_host_id=expected_host_id,
+            gateway_ssl_context=gateway_ssl_context,
+            timeout=timeout,
+            allow_insecure_ws=allow_insecure_ws,
+            auto_reconnect=not once,
+            max_streams=max_streams,
+            heartbeat_interval=heartbeat_interval,
+            heartbeat_timeout=heartbeat_timeout,
+        )
+        self._servers: list[asyncio.Server] = []
+        self._stream_tasks: set[asyncio.Task[None]] = set()
         self._accepted = False
-        self._busy = False
         self._done = asyncio.Event()
+        self.addresses: tuple[tuple[str, int], ...] = ()
         self.address: tuple[str, int] | None = None
 
+    @property
+    def client(self) -> ForwardClient:
+        """Expose the underlying persistent ForwardClient."""
+        return self._client
+
     async def start(self) -> tuple[str, int]:
-        """Bind the local TCP listener."""
-        self._server = await asyncio.start_server(
-            self._handle_conn,
-            self._listen_host,
-            self._listen_port,
-        )
-        sock = self._server.sockets[0]
-        addr = sock.getsockname()
-        self.address = (str(addr[0]), int(addr[1]))
+        """Connect the persistent mTLS mux client eagerly and bind all local listeners."""
+        await self._client.start()
+        addrs: list[tuple[str, int]] = []
+        try:
+            for spec in self._specs:
+                srv = await asyncio.start_server(
+                    lambda r, w, sp=spec: self._on_accept(sp, r, w),
+                    spec.listen_host,
+                    spec.listen_port,
+                )
+                self._servers.append(srv)
+                sock = srv.sockets[0]
+                addr = sock.getsockname()
+                addrs.append((str(addr[0]), int(addr[1])))
+        except BaseException:
+            await self.close()
+            raise
+        self.addresses = tuple(addrs)
+        self.address = addrs[0]
         return self.address
 
-    async def _handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if (self._once and self._accepted) or self._busy:
+    def _on_accept(self, spec: ForwardSpec, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._once and self._accepted:
             writer.close()
             return
         self._accepted = True
-        self._busy = True
-        self._active_task = asyncio.current_task()
-        tunnel: ForwardTunnel | None = None
+        task = asyncio.create_task(self._handle_conn(spec, reader, writer))
+        self._stream_tasks.add(task)
+        task.add_done_callback(self._stream_tasks.discard)
+
+    async def _handle_conn(
+        self,
+        spec: ForwardSpec,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        stream: MuxStream | None = None
         try:
-            tunnel = await open_forward_tunnel(
-                gateway_url=self._gateway_url,
-                gateway_token=self._gateway_token,
-                session_id=self._session_id,
-                export_name=self._export_name,
-                client_ssl_context=self._client_ssl_context,
-                trusted_hosts=self._trusted_hosts,
-                expected_host_id=self._expected_host_id,
-                gateway_ssl_context=self._gateway_ssl_context,
-                timeout=self._timeout,
-                allow_insecure_ws=self._allow_insecure_ws,
-            )
-            await tunnel.bridge(reader, writer)
-        except (OSError, EOFError, TimeoutError, ssl.SSLError, ExportDeniedError, GatewayClientError):
+            stream = await self._client.open_stream(spec.export_name)
+            await bridge_stream_with_tcp(stream, reader, writer)
+        except (
+            OSError,
+            EOFError,
+            TimeoutError,
+            ssl.SSLError,
+            ExportDeniedError,
+            GatewayClientError,
+            StreamResetError,
+            StreamProtocolError,
+            CarrierError,
+        ):
             pass
         finally:
-            self._busy = False
-            if tunnel is not None:
-                await tunnel.close()
+            if stream is not None and not stream.is_closed:
+                await stream.reset("local_closed")
             if not writer.is_closing():
                 writer.close()
                 try:
@@ -174,24 +404,29 @@ class ForwardListener:
                 except (OSError, TimeoutError):
                     pass
             if self._once:
+                await self._client.close()
                 self._done.set()
 
     async def wait_done(self) -> None:
-        """Wait for the one-shot forwarded connection (or active connection) to complete."""
+        """Wait for one-shot completion (or currently active streams in persistent mode)."""
         if self._once:
             await self._done.wait()
-        elif self._active_task is not None:
-            await self._active_task
+        elif self._stream_tasks:
+            await asyncio.gather(*list(self._stream_tasks), return_exceptions=True)
 
     async def close(self) -> None:
-        """Stop listening and cancel any active bridge."""
+        """Stop all listeners, cancel active stream tasks, and close the tunnel."""
         self._done.set()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
-            await asyncio.gather(self._active_task, return_exceptions=True)
+        for srv in self._servers:
+            srv.close()
+            await srv.wait_closed()
+        self._servers.clear()
+        for task in list(self._stream_tasks):
+            if not task.done():
+                task.cancel()
+        if self._stream_tasks:
+            await asyncio.gather(*list(self._stream_tasks), return_exceptions=True)
+        await self._client.close()
 
     async def __aenter__(self) -> ForwardListener:
         await self.start()

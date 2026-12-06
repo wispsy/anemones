@@ -12,8 +12,9 @@ import stat
 import sys
 
 from .agent import HostAgent
-from .client import ForwardListener
+from .client import ForwardListener, ForwardSpec
 from .identity import ExportTarget, HostPolicy, PeerIdentity, build_mtls_context, load_cert_fingerprint
+from .mux import DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT
 from .server import GatewayServer, GatewayServerConfig, SessionGrant
 
 
@@ -77,6 +78,48 @@ def _load_server_tokens(args: argparse.Namespace) -> dict[str, str]:
     return tokens
 
 
+def _parse_agent_exports(args: argparse.Namespace) -> dict[str, ExportTarget]:
+    exports: dict[str, ExportTarget] = {}
+    if args.export_name or args.target:
+        if not (args.export_name and args.target):
+            raise ValueError("--export-name and --target must be supplied together")
+        host, port_str = args.target.rsplit(":", 1)
+        exports[args.export_name] = ExportTarget(args.export_name, host, int(port_str))
+    for spec in args.export:
+        if "=" not in spec:
+            raise ValueError("--export must use NAME=HOST:PORT format")
+        name, target = spec.split("=", 1)
+        host, port_str = target.rsplit(":", 1)
+        exports[name] = ExportTarget(name, host, int(port_str))
+    if not exports:
+        raise ValueError("at least one export must be supplied via --export or --export-name/--target")
+    return exports
+
+
+def _parse_client_forwards(args: argparse.Namespace) -> tuple[ForwardSpec, ...]:
+    specs: list[ForwardSpec] = []
+    if args.export_name:
+        specs.append(
+            ForwardSpec(
+                export_name=args.export_name,
+                listen_host=args.listen_host,
+                listen_port=args.listen_port,
+            )
+        )
+    for item in args.forward:
+        if "=" not in item:
+            raise ValueError("--forward must use EXPORT=PORT or EXPORT=HOST:PORT format")
+        name, addr = item.split("=", 1)
+        if ":" in addr:
+            host, port_str = addr.rsplit(":", 1)
+        else:
+            host, port_str = args.listen_host, addr
+        specs.append(ForwardSpec(export_name=name, listen_host=host, listen_port=int(port_str)))
+    if not specs:
+        raise ValueError("at least one forward must be supplied via --forward or --export-name")
+    return tuple(specs)
+
+
 def _gateway_client_ssl(cafile: str | None) -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=cafile) if cafile else None
 
@@ -112,12 +155,11 @@ async def _cmd_server(args: argparse.Namespace) -> int:
 
 async def _cmd_agent(args: argparse.Namespace) -> int:
     token = _resolve_gateway_token(args)
-    export_host, export_port_str = args.target.rsplit(":", 1)
-    target = ExportTarget(args.export_name, export_host, int(export_port_str))
+    exports = _parse_agent_exports(args)
     client_peer = PeerIdentity.from_pem_file(args.client_id, args.client_cert)
     policy = HostPolicy(
-        exports={args.export_name: target},
-        peer_grants={args.client_id: frozenset({args.export_name})},
+        exports=exports,
+        peer_grants={args.client_id: frozenset(exports)},
     )
     host_ctx = build_mtls_context(
         server_side=True,
@@ -125,6 +167,7 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
         keyfile=args.key,
         trusted_peers=(client_peer,),
     )
+    hb_interval = None if args.heartbeat_interval <= 0 else args.heartbeat_interval
     agent = HostAgent(
         gateway_url=args.gateway,
         gateway_token=token,
@@ -133,6 +176,8 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
         policy=policy,
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
         allow_insecure_ws=args.allow_insecure_ws,
+        heartbeat_interval=hb_interval,
+        heartbeat_timeout=args.heartbeat_timeout,
     )
     if args.persist:
         await agent.serve_forever(args.session, expected_client_id=args.client_id)
@@ -143,6 +188,7 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
 
 async def _cmd_forward(args: argparse.Namespace) -> int:
     token = _resolve_gateway_token(args)
+    forwards = _parse_client_forwards(args)
     host_peer = PeerIdentity.from_pem_file(args.host_id, args.host_cert)
     client_ctx = build_mtls_context(
         server_side=False,
@@ -150,22 +196,23 @@ async def _cmd_forward(args: argparse.Namespace) -> int:
         keyfile=args.key,
         trusted_peers=(host_peer,),
     )
+    hb_interval = None if args.heartbeat_interval <= 0 else args.heartbeat_interval
     async with ForwardListener(
-        listen_host=args.listen_host,
-        listen_port=args.listen_port,
+        forwards=forwards,
         gateway_url=args.gateway,
         gateway_token=token,
         session_id=args.session,
-        export_name=args.export_name,
         client_ssl_context=client_ctx,
         trusted_hosts={args.host_id: host_peer},
         expected_host_id=args.host_id,
         gateway_ssl_context=_gateway_client_ssl(args.gateway_ca),
         allow_insecure_ws=args.allow_insecure_ws,
         once=not args.persist,
+        heartbeat_interval=hb_interval,
+        heartbeat_timeout=args.heartbeat_timeout,
     ) as listener:
-        addr = listener.address
-        print(f"anemones forwarding 127.0.0.1:{addr[1]} -> {args.host_id}:{args.export_name}", flush=True)
+        for spec, addr in zip(forwards, listener.addresses):
+            print(f"anemones forwarding {addr[0]}:{addr[1]} -> {args.host_id}:{spec.export_name}", flush=True)
         if args.persist:
             await asyncio.Event().wait()
         else:
@@ -190,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
     srv.add_argument("--session", action="append", default=[], help="SESSION_ID:CLIENT_PEER:HOST_PEER")
     srv.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// server without TLS")
 
-    ag = sub.add_parser("agent", help="Run a host agent serving one named TCP export session.")
+    ag = sub.add_parser("agent", help="Run a host agent serving multiplexed named TCP exports.")
     ag.add_argument("--gateway", required=True)
     ag.add_argument("--gateway-ca", default=None)
     ag.add_argument("--token-file", default=None, help="Private file (0600) or '-' for stdin token")
@@ -200,14 +247,17 @@ def build_parser() -> argparse.ArgumentParser:
     ag.add_argument("--key", required=True)
     ag.add_argument("--client-id", required=True)
     ag.add_argument("--client-cert", required=True)
-    ag.add_argument("--export-name", required=True)
-    ag.add_argument("--target", required=True, help="HOST:PORT")
+    ag.add_argument("--export", action="append", default=[], help="NAME=HOST:PORT export mapping (repeatable)")
+    ag.add_argument("--export-name", default=None, help="Single export name (pair with --target)")
+    ag.add_argument("--target", default=None, help="Single export HOST:PORT (pair with --export-name)")
+    ag.add_argument("--heartbeat-interval", type=float, default=DEFAULT_HEARTBEAT_INTERVAL)
+    ag.add_argument("--heartbeat-timeout", type=float, default=DEFAULT_HEARTBEAT_TIMEOUT)
     ag.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
     ag_mode = ag.add_mutually_exclusive_group()
     ag_mode.add_argument("--once", action="store_true", help="Serve one session and exit (default)")
-    ag_mode.add_argument("--persist", action="store_true", help="Keep serving sequential sessions")
+    ag_mode.add_argument("--persist", action="store_true", help="Keep serving and reconnecting across sessions")
 
-    fw = sub.add_parser("forward", help="Listen locally and forward one TCP connection to a host export.")
+    fw = sub.add_parser("forward", help="Listen locally and multiplex TCP connections to host export(s).")
     fw.add_argument("--gateway", required=True)
     fw.add_argument("--gateway-ca", default=None)
     fw.add_argument("--token-file", default=None, help="Private file (0600) or '-' for stdin token")
@@ -217,13 +267,16 @@ def build_parser() -> argparse.ArgumentParser:
     fw.add_argument("--key", required=True)
     fw.add_argument("--host-id", required=True)
     fw.add_argument("--host-cert", required=True)
-    fw.add_argument("--export-name", required=True)
+    fw.add_argument("--forward", action="append", default=[], help="EXPORT=PORT or EXPORT=HOST:PORT (repeatable)")
+    fw.add_argument("--export-name", default=None, help="Single export name")
     fw.add_argument("--listen-host", default="127.0.0.1")
     fw.add_argument("--listen-port", type=int, default=0)
+    fw.add_argument("--heartbeat-interval", type=float, default=DEFAULT_HEARTBEAT_INTERVAL)
+    fw.add_argument("--heartbeat-timeout", type=float, default=DEFAULT_HEARTBEAT_TIMEOUT)
     fw.add_argument("--allow-insecure-ws", action="store_true", help="Allow plaintext ws:// gateway URL")
     fw_mode = fw.add_mutually_exclusive_group()
     fw_mode.add_argument("--once", action="store_true", help="Forward one TCP connection and exit (default)")
-    fw_mode.add_argument("--persist", action="store_true", help="Keep accepting sequential TCP connections")
+    fw_mode.add_argument("--persist", action="store_true", help="Keep persistent multiplexed tunnel with auto-reconnect")
 
     return parser
 

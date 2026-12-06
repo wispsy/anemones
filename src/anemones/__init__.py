@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .agent import HostAgent
 from .cli import main
-from .client import ForwardListener, ForwardTunnel, open_forward_tunnel
+from .client import ForwardClient, ForwardListener, ForwardSpec, ForwardTunnel, open_forward_tunnel
 from .gateway_client import (
     GatewayClientError,
     GatewayClosedError,
@@ -23,8 +23,15 @@ from .identity import (
     load_cert_fingerprint,
     pem_cert_fingerprint,
 )
+from .mux import (
+    ExportDeniedError,
+    MuxSession,
+    MuxStream,
+    StreamProtocolError,
+    StreamResetError,
+    bridge_stream_with_tcp,
+)
 from .server import GatewayServer, GatewayServerConfig, SessionGrant, create_gateway_app
-from .stream import ExportDeniedError, FrameCodec, StreamProtocolError, bridge_tcp_over_tls
 from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
 
 __all__ = [
@@ -32,9 +39,10 @@ __all__ = [
     "CarrierError",
     "ExportDeniedError",
     "ExportTarget",
+    "ForwardClient",
     "ForwardListener",
+    "ForwardSpec",
     "ForwardTunnel",
-    "FrameCodec",
     "GatewayClientError",
     "GatewayClosedError",
     "GatewayCommandError",
@@ -43,14 +51,17 @@ __all__ = [
     "GatewayServerConfig",
     "HostAgent",
     "HostPolicy",
+    "MuxSession",
+    "MuxStream",
     "PairedChannelCarrier",
     "PeerIdentity",
     "SGW1Client",
     "SGWMessage",
     "SessionGrant",
     "StreamProtocolError",
+    "StreamResetError",
     "TLSChannel",
-    "bridge_tcp_over_tls",
+    "bridge_stream_with_tcp",
     "build_mtls_context",
     "cert_fingerprint",
     "create_gateway_app",

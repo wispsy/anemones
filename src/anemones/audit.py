@@ -117,6 +117,35 @@ class AuditEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class AuditCheckpoint:
+    """External checkpoint anchoring a prefix of the audit log against tail truncation."""
+
+    seq: int
+    entry_hash: str
+    timestamp: float
+    signature: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "seq": self.seq,
+            "entry_hash": self.entry_hash,
+            "timestamp": self.timestamp,
+        }
+        if self.signature is not None:
+            out["signature"] = self.signature
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AuditCheckpoint:
+        return cls(
+            seq=int(data["seq"]),
+            entry_hash=str(data["entry_hash"]),
+            timestamp=float(data["timestamp"]),
+            signature=str(data["signature"]) if data.get("signature") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AuditVerificationResult:
     """Summary of hash-chain and optional HMAC signature verification."""
 
@@ -124,17 +153,30 @@ class AuditVerificationResult:
     event_count: int
     verified_signatures: int
     error: str | None = None
+    present_signatures: int = 0
 
 
-def verify_events(events: list[AuditEvent] | tuple[AuditEvent, ...], *, keyring: Keyring | None = None) -> AuditVerificationResult:
-    """Verify contiguous sequences, prev_hash chaining, entry hashes, and HMAC signatures."""
+def verify_events(
+    events: list[AuditEvent] | tuple[AuditEvent, ...],
+    *,
+    keyring: Keyring | None = None,
+    checkpoint: AuditCheckpoint | None = None,
+) -> AuditVerificationResult:
+    """Verify contiguous sequences, prev_hash chaining, entry hashes, HMAC signatures, and checkpoint."""
     expected_prev = GENESIS_HASH
+    present_sigs = 0
     verified_sigs = 0
     for idx, ev in enumerate(events, start=1):
+        if ev.signature is not None:
+            present_sigs += 1
         if ev.seq != idx:
-            return AuditVerificationResult(False, len(events), verified_sigs, f"unexpected seq {ev.seq} at index {idx}")
+            return AuditVerificationResult(
+                False, len(events), verified_sigs, f"unexpected seq {ev.seq} at index {idx}", present_sigs
+            )
         if not constant_time_equal(ev.prev_hash, expected_prev):
-            return AuditVerificationResult(False, len(events), verified_sigs, f"broken prev_hash at seq {ev.seq}")
+            return AuditVerificationResult(
+                False, len(events), verified_sigs, f"broken prev_hash at seq {ev.seq}", present_sigs
+            )
         canonical = _canonical_event_bytes(
             seq=ev.seq,
             timestamp=ev.timestamp,
@@ -147,17 +189,44 @@ def verify_events(events: list[AuditEvent] | tuple[AuditEvent, ...], *, keyring:
         )
         expected_hash = sha256_hex(canonical)
         if not constant_time_equal(ev.entry_hash, expected_hash):
-            return AuditVerificationResult(False, len(events), verified_sigs, f"hash mismatch at seq {ev.seq}")
+            return AuditVerificationResult(
+                False, len(events), verified_sigs, f"hash mismatch at seq {ev.seq}", present_sigs
+            )
         if keyring is not None:
             if ev.signature is None:
-                return AuditVerificationResult(False, len(events), verified_sigs, f"missing signature at seq {ev.seq}")
+                return AuditVerificationResult(
+                    False, len(events), verified_sigs, f"missing signature at seq {ev.seq}", present_sigs
+                )
             if not _verify_signature(ev.entry_hash, ev.signature, keyring):
-                return AuditVerificationResult(False, len(events), verified_sigs, f"invalid signature at seq {ev.seq}")
-            verified_sigs += 1
-        elif ev.signature is not None:
+                return AuditVerificationResult(
+                    False, len(events), verified_sigs, f"invalid signature at seq {ev.seq}", present_sigs
+                )
             verified_sigs += 1
         expected_prev = ev.entry_hash
-    return AuditVerificationResult(True, len(events), verified_sigs, None)
+    if checkpoint is not None and checkpoint.seq > 0:
+        if len(events) < checkpoint.seq:
+            return AuditVerificationResult(
+                False,
+                len(events),
+                verified_sigs,
+                f"log truncated before checkpoint seq {checkpoint.seq}",
+                present_sigs,
+            )
+        anchored = events[checkpoint.seq - 1]
+        if not constant_time_equal(anchored.entry_hash, checkpoint.entry_hash):
+            return AuditVerificationResult(
+                False,
+                len(events),
+                verified_sigs,
+                f"checkpoint hash mismatch at seq {checkpoint.seq}",
+                present_sigs,
+            )
+        if keyring is not None and checkpoint.signature is not None:
+            if not _verify_signature(checkpoint.entry_hash, checkpoint.signature, keyring):
+                return AuditVerificationResult(
+                    False, len(events), verified_sigs, "invalid checkpoint signature", present_sigs
+                )
+    return AuditVerificationResult(True, len(events), verified_sigs, None, present_sigs)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -289,18 +358,42 @@ class AuditLog:
             results = results[-limit:] if limit else []
         return tuple(results)
 
-    def verify(self, *, keyring: Keyring | None = None) -> AuditVerificationResult:
+    def checkpoint(self) -> AuditCheckpoint:
+        """Create an anchor checkpoint of the latest event in the audit log."""
+        if not self._events:
+            return AuditCheckpoint(seq=0, entry_hash=GENESIS_HASH, timestamp=time.time())
+        last = self._events[-1]
+        sig = _compute_signature(last.entry_hash, self._keyring) if self._keyring is not None else None
+        return AuditCheckpoint(
+            seq=last.seq,
+            entry_hash=last.entry_hash,
+            timestamp=last.timestamp,
+            signature=sig,
+        )
+
+    def verify(
+        self,
+        *,
+        keyring: Keyring | None = None,
+        checkpoint: AuditCheckpoint | None = None,
+    ) -> AuditVerificationResult:
         """Verify integrity of all loaded events (or disk contents if file-backed)."""
         check_keyring = self._keyring if keyring is None else keyring
         if self._path is not None:
-            return self.verify_file(self._path, keyring=check_keyring)
-        return verify_events(self._events, keyring=check_keyring)
+            return self.verify_file(self._path, keyring=check_keyring, checkpoint=checkpoint)
+        return verify_events(self._events, keyring=check_keyring, checkpoint=checkpoint)
 
     @classmethod
-    def verify_file(cls, path: str | Path, *, keyring: Keyring | None = None) -> AuditVerificationResult:
+    def verify_file(
+        cls,
+        path: str | Path,
+        *,
+        keyring: Keyring | None = None,
+        checkpoint: AuditCheckpoint | None = None,
+    ) -> AuditVerificationResult:
         """Verify an audit JSONL file directly from disk."""
         try:
             log = cls(path=path, keyring=keyring, verify_on_load=False)
         except AuditIntegrityError as exc:
-            return AuditVerificationResult(False, 0, 0, str(exc))
-        return verify_events(log._events, keyring=keyring)
+            return AuditVerificationResult(False, 0, 0, str(exc), 0)
+        return verify_events(log._events, keyring=keyring, checkpoint=checkpoint)

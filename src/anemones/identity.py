@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -208,3 +208,55 @@ def authenticate_peer(
     if matched is None:
         raise AuthenticationError("untrusted_peer_certificate")
     return matched
+
+
+class VersionedTLSContextProvider:
+    """Maintains a versioned TLS 1.3 SSLContext refreshed when peer trust material changes."""
+
+    def __init__(
+        self,
+        *,
+        server_side: bool,
+        certfile: str | Path,
+        keyfile: str | Path,
+        peers_provider: Callable[[], Sequence[PeerIdentity]],
+    ) -> None:
+        self._server_side = server_side
+        self._certfile = Path(certfile)
+        self._keyfile = Path(keyfile)
+        self._peers_provider = peers_provider
+        self._version_key: tuple[object, ...] | None = None
+        self._cached_ctx: ssl.SSLContext | None = None
+        self.version = 0
+
+    def current_context(self, *, now: float | None = None) -> ssl.SSLContext:
+        """Return a current TLS 1.3 SSLContext, rebuilding when local or trusted certs change."""
+        peers = tuple(sorted(self._peers_provider(), key=lambda p: p.device_id))
+        local_fp = load_cert_fingerprint(self._certfile)
+        trust_key: list[object] = [local_fp]
+        valid_peers: list[PeerIdentity] = []
+        for peer in peers:
+            pems = peer.valid_cert_pems(now=now)
+            if not pems:
+                continue
+            valid_peers.append(peer)
+            alt_fps = tuple(
+                b.cert_sha256 for b in peer.alternate_fingerprints if b.cert_pem and b.is_valid(now=now)
+            )
+            trust_key.append((peer.device_id, peer.cert_sha256, alt_fps))
+        if not valid_peers:
+            self._version_key = None
+            self._cached_ctx = None
+            raise AuthenticationError("no_trusted_peers")
+
+        key_tuple = tuple(trust_key)
+        if self._cached_ctx is None or key_tuple != self._version_key:
+            self._cached_ctx = build_mtls_context(
+                server_side=self._server_side,
+                certfile=self._certfile,
+                keyfile=self._keyfile,
+                trusted_peers=valid_peers,
+            )
+            self._version_key = key_tuple
+            self.version += 1
+        return self._cached_ctx

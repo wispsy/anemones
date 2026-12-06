@@ -13,7 +13,15 @@ import sys
 
 from .agent import HostAgent
 from .client import ForwardClient, ForwardListener, ForwardSpec
-from .identity import ExportTarget, HostPolicy, PeerIdentity, build_mtls_context, load_cert_fingerprint
+from .control.service import ControlPlaneServer
+from .identity import (
+    ExportTarget,
+    HostPolicy,
+    PeerIdentity,
+    VersionedTLSContextProvider,
+    build_mtls_context,
+    load_cert_fingerprint,
+)
 from .mux import DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_HEARTBEAT_TIMEOUT
 from .registry import DeviceRegistry
 from .server import GatewayServer, GatewayServerConfig, SessionGrant
@@ -157,11 +165,15 @@ async def _cmd_server(args: argparse.Namespace) -> int:
         sessions=sessions,
         registry=registry,
     )
-    async with GatewayServer(cfg, ssl_context=ssl_ctx, allow_insecure_ws=args.allow_insecure_ws) as srv:
-        addr = srv.address
-        scheme = "wss" if ssl_ctx else "ws"
-        print(f"anemones gateway listening on {scheme}://{addr[0]}:{addr[1]}/", flush=True)
-        await asyncio.Event().wait()
+    try:
+        async with GatewayServer(cfg, ssl_context=ssl_ctx, allow_insecure_ws=args.allow_insecure_ws) as srv:
+            addr = srv.address
+            scheme = "wss" if ssl_ctx else "ws"
+            print(f"anemones gateway listening on {scheme}://{addr[0]}:{addr[1]}/", flush=True)
+            await asyncio.Event().wait()
+    finally:
+        if registry is not None:
+            registry.close()
     return 0
 
 
@@ -185,25 +197,32 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
         exports = _parse_agent_exports(args)
         assert args.client_id is not None
         policy = HostPolicy(exports=exports, peer_grants={args.client_id: frozenset(exports)})
-        trust_source: list[PeerIdentity] = list(trusted_clients.values())
+        host_ctx = build_mtls_context(
+            server_side=True,
+            certfile=args.cert,
+            keyfile=args.key,
+            trusted_peers=list(trusted_clients.values()),
+        )
+        tls_provider = None
     else:
         if args.export or args.export_name:
             exports = _parse_agent_exports(args)
             if args.client_id:
                 policy = HostPolicy(exports=exports, peer_grants={args.client_id: frozenset(exports)})
-        trust_source = list(registry.trusted_peers(role="client").values()) or list(trusted_clients.values())
+        host_ctx = None
+        tls_provider = VersionedTLSContextProvider(
+            server_side=True,
+            certfile=args.cert,
+            keyfile=args.key,
+            peers_provider=lambda: tuple(registry.trusted_peers(role="client").values()) or tuple(trusted_clients.values()),
+        )
 
-    host_ctx = build_mtls_context(
-        server_side=True,
-        certfile=args.cert,
-        keyfile=args.key,
-        trusted_peers=trust_source,
-    )
     hb_interval = None if args.heartbeat_interval <= 0 else args.heartbeat_interval
     agent = HostAgent(
         gateway_url=args.gateway,
         gateway_token=token,
         host_ssl_context=host_ctx,
+        tls_context_provider=tls_provider,
         trusted_clients=trusted_clients or None,
         policy=policy,
         registry=registry,
@@ -213,10 +232,14 @@ async def _cmd_agent(args: argparse.Namespace) -> int:
         heartbeat_interval=hb_interval,
         heartbeat_timeout=args.heartbeat_timeout,
     )
-    if args.persist:
-        await agent.serve_forever(args.session, expected_client_id=args.client_id)
-    else:
-        await agent.serve_session(args.session, expected_client_id=args.client_id)
+    try:
+        if args.persist:
+            await agent.serve_forever(args.session, expected_client_id=args.client_id)
+        else:
+            await agent.serve_session(args.session, expected_client_id=args.client_id)
+    finally:
+        if registry is not None:
+            registry.close()
     return 0
 
 
@@ -256,6 +279,13 @@ async def _cmd_discover(args: argparse.Namespace) -> int:
 
 def _cmd_registry(args: argparse.Namespace) -> int:
     reg = DeviceRegistry(state_dir=args.state_dir)
+    try:
+        return _dispatch_registry(reg, args)
+    finally:
+        reg.close()
+
+
+def _dispatch_registry(reg: DeviceRegistry, args: argparse.Namespace) -> int:
     sub = args.registry_command
     if sub == "init":
         print(f"initialized registry at {reg.state_dir}")
@@ -335,7 +365,18 @@ def _cmd_registry(args: argparse.Namespace) -> int:
         return 0
     if sub == "audit-verify":
         res = reg.verify_audit_log()
-        print(json.dumps({"ok": res.ok, "event_count": res.event_count, "verified_signatures": res.verified_signatures, "error": res.error}, sort_keys=True))
+        print(
+            json.dumps(
+                {
+                    "ok": res.ok,
+                    "event_count": res.event_count,
+                    "present_signatures": res.present_signatures,
+                    "verified_signatures": res.verified_signatures,
+                    "error": res.error,
+                },
+                sort_keys=True,
+            )
+        )
         return 0 if res.ok else 2
     return 1
 
@@ -518,9 +559,62 @@ def build_parser() -> argparse.ArgumentParser:
     it.add_argument("--session-id", required=True)
     it.add_argument("--ttl", type=float, default=300.0)
 
-    reg_sub.add_parser("audit-verify", help="Verify hash chain and HMAC signatures of audit.jsonl.")
+    reg_sub.add_parser("audit-verify", help="Verify hash chain and HMAC signatures of audit records.")
+
+    cs = sub.add_parser("control-server", help="Run the authenticated ControlPlaneServer HTTPS API.")
+    cs.add_argument("--state-dir", required=True)
+    cs.add_argument("--host", default="127.0.0.1")
+    cs.add_argument("--port", type=int, default=8444)
+    cs.add_argument("--cert", default=None)
+    cs.add_argument("--key", default=None)
+    cs.add_argument("--admin-tokens-file", default=None)
+    cs.add_argument("--admin-token", action="append", default=[])
+    cs.add_argument("--device-tokens-file", default=None)
+    cs.add_argument("--allow-insecure-http", action="store_true")
 
     return parser
+
+
+async def _cmd_control_server(args: argparse.Namespace) -> int:
+    admin_tokens = _parse_kv(args.admin_token, label="admin-token")
+    if args.admin_tokens_file is not None:
+        raw = _read_private_secret_text(args.admin_tokens_file)
+        lines = [line.strip() for line in raw.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        admin_tokens.update(_parse_kv(lines, label="admin-tokens-file"))
+    if not admin_tokens:
+        raise ValueError("at least one admin token is required")
+
+    device_tokens: dict[str, str] = {}
+    if args.device_tokens_file is not None:
+        raw_dev = _read_private_secret_text(args.device_tokens_file)
+        dlines = [line.strip() for line in raw_dev.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        device_tokens.update(_parse_kv(dlines, label="device-tokens-file"))
+
+    ssl_ctx: ssl.SSLContext | None = None
+    if args.cert and args.key:
+        ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_ctx.load_cert_chain(args.cert, args.key)
+    elif not args.allow_insecure_http:
+        raise ValueError("control-server requires --cert and --key for HTTPS (or --allow-insecure-http)")
+
+    reg = DeviceRegistry(state_dir=args.state_dir)
+    try:
+        async with ControlPlaneServer(
+            reg,
+            admin_tokens=admin_tokens,
+            device_tokens=device_tokens,
+            host=args.host,
+            port=args.port,
+            ssl_context=ssl_ctx,
+            allow_insecure_http=args.allow_insecure_http,
+        ) as srv:
+            addr = srv.address
+            scheme = "https" if ssl_ctx else "http"
+            print(f"anemones control-plane listening on {scheme}://{addr[0]}:{addr[1]}/", flush=True)
+            await asyncio.Event().wait()
+    finally:
+        reg.close()
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -539,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
             return asyncio.run(_cmd_discover(args))
         if args.command == "registry":
             return _cmd_registry(args)
+        if args.command == "control-server":
+            return asyncio.run(_cmd_control_server(args))
     except KeyboardInterrupt:
         return 130
     return 1

@@ -10,6 +10,7 @@ import logging
 import ssl
 
 from .bridge import bridge_stream_with_tcp
+from .control.service import ControlPlaneClient
 from .errors import (
     ExportDeniedError,
     ProtocolViolationError,
@@ -64,6 +65,7 @@ class ForwardClient:
         expected_host_id: str,
         registry: DeviceRegistry | None = None,
         client_device_id: str | None = None,
+        control_client: ControlPlaneClient | None = None,
         tls_context_provider: VersionedTLSContextProvider | None = None,
         token_provider: Callable[[str], Awaitable[str] | str] | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
@@ -77,10 +79,14 @@ class ForwardClient:
         max_backoff: float = 5.0,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if registry is None and ((gateway_token is None and token_provider is None) or trusted_hosts is None):
-            raise ValueError("ForwardClient requires either registry or (gateway_token/token_provider, trusted_hosts)")
-        if gateway_token is None and token_provider is None and (registry is None or client_device_id is None):
-            raise ValueError("client_device_id is required when minting gateway tokens from registry")
+        if registry is None and control_client is None and (
+            (gateway_token is None and token_provider is None) or trusted_hosts is None
+        ):
+            raise ValueError(
+                "ForwardClient requires registry, control_client, or (gateway_token/token_provider, trusted_hosts)"
+            )
+        if gateway_token is None and token_provider is None and ((registry is None and control_client is None) or client_device_id is None):
+            raise ValueError("client_device_id is required when minting gateway tokens from registry/control_client")
         if client_ssl_context is None and tls_context_provider is None:
             raise ValueError("either client_ssl_context or tls_context_provider is required")
         self._gateway_url = gateway_url
@@ -92,6 +98,7 @@ class ForwardClient:
         self._trusted_hosts = dict(trusted_hosts) if trusted_hosts is not None else {}
         self._expected_host_id = expected_host_id
         self._registry = registry
+        self._control_client = control_client
         self._client_device_id = client_device_id
         self._gateway_ssl_context = gateway_ssl_context
         self._timeout = timeout
@@ -125,17 +132,21 @@ class ForwardClient:
             token = await supplied if inspect.isawaitable(supplied) else supplied
         elif self._gateway_token is not None:
             token = self._gateway_token
+        elif self._control_client is not None:
+            token = await self._control_client.issue_gateway_token(self._client_device_id, self._session_id)  # type: ignore[arg-type]
         else:
             token = self._registry.issue_gateway_token(self._client_device_id, self._session_id)  # type: ignore[union-attr, arg-type]
-        trusted_hosts = (
-            self._registry.trusted_peers(role="host")
-            if self._registry is not None
-            else self._trusted_hosts
-        )
-        if self._registry is not None:
+        if self._control_client is not None:
+            _, trusted_hosts = await self._control_client.fetch_trusted_peers(role="host")
+            for did, peer in self._trusted_hosts.items():
+                trusted_hosts.setdefault(did, peer)
+        elif self._registry is not None:
+            trusted_hosts = self._registry.trusted_peers(role="host")
             for did, peer in self._trusted_hosts.items():
                 if self._registry.get_device(did) is None:
                     trusted_hosts.setdefault(did, peer)
+        else:
+            trusted_hosts = self._trusted_hosts
         sgw = await SGW1Client.connect(
             self._gateway_url,
             ssl_context=self._gateway_ssl_context,

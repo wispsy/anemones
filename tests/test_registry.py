@@ -57,7 +57,7 @@ class RegistryTests(unittest.TestCase):
             if os.name == "posix":
                 self.assertEqual(state_dir.stat().st_mode & 0o777, 0o700)
                 self.assertEqual((state_dir / "keyring.json").stat().st_mode & 0o777, 0o600)
-                self.assertEqual((state_dir / "registry.json").stat().st_mode & 0o777, 0o600)
+                self.assertEqual((state_dir / "registry.sqlite3").stat().st_mode & 0o777, 0o600)
 
             reloaded = DeviceRegistry(state_dir=state_dir)
             self.assertEqual(set(reloaded.trusted_peers()), {"host-a", "client-a"})

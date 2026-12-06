@@ -8,6 +8,7 @@ import ssl
 import struct
 from typing import Protocol
 
+from .errors import SessionUnavailableError
 from .gateway_client import GatewayClientError, SGWMessage
 from .identity import PeerIdentity, authenticate_peer
 
@@ -30,7 +31,7 @@ class ChannelClient(Protocol):
     async def close(self, code: int = 1000) -> None: ...
 
 
-class CarrierError(OSError):
+class CarrierError(SessionUnavailableError):
     """Raised when the underlying SGW1 carrier overflows, drops sequence, or disconnects."""
 
 

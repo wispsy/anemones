@@ -520,7 +520,15 @@ class ControlPlaneClient:
             try:
                 writer.write(req)
                 await writer.drain()
-                raw_resp = await reader.read(524_288)
+                chunks = bytearray()
+                while True:
+                    part = await reader.read(65_536)
+                    if not part:
+                        break
+                    chunks.extend(part)
+                    if len(chunks) > _MAX_HTTP_BODY + 16_384:
+                        raise ControlPlaneError(502, "HTTP response too large")
+                raw_resp = bytes(chunks)
             finally:
                 writer.close()
                 try:

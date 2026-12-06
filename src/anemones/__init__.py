@@ -33,7 +33,9 @@ from .identity import (
     load_cert_fingerprint,
     pem_cert_fingerprint,
 )
+from .protocol import SessionSettings
 from .reconnect import RetryPolicy
+from .scheduler import DRRScheduler
 from .server import GatewayServer, GatewayServerConfig, SessionGrant, create_gateway_app
 from .session import MuxSession
 from .stream import MuxStream
@@ -43,6 +45,7 @@ __all__ = [
     "AuthenticationError",
     "BoundedQueue",
     "CarrierError",
+    "DRRScheduler",
     "ExportDeniedError",
     "ExportTarget",
     "ForwardClient",
@@ -66,6 +69,7 @@ __all__ = [
     "SGW1Client",
     "SGWMessage",
     "SessionGrant",
+    "SessionSettings",
     "SessionUnavailableError",
     "StreamLimitError",
     "StreamProtocolError",

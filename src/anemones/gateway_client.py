@@ -76,6 +76,10 @@ def encode_sgw1(metadata: Mapping[str, Any], payload: bytes = b"") -> bytes:
     return MAGIC + struct.pack("!H", len(header)) + header + payload
 
 
+def _reject_json_constant(_value: str) -> None:
+    raise GatewayProtocolError("non-finite JSON constant in SGW1 metadata")
+
+
 def decode_sgw1(raw: bytes) -> tuple[dict[str, Any], bytes]:
     """Decode an SGW1 binary packet into (metadata_dict, payload)."""
     if len(raw) < 6 or raw[:4] != MAGIC:
@@ -86,7 +90,7 @@ def decode_sgw1(raw: bytes) -> tuple[dict[str, Any], bytes]:
     meta_raw = raw[6 : 6 + meta_len]
     payload = raw[6 + meta_len :]
     try:
-        meta = json.loads(meta_raw.decode("utf-8"))
+        meta = json.loads(meta_raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except (UnicodeDecodeError, ValueError) as exc:
         raise GatewayProtocolError("invalid SGW1 JSON metadata") from exc
     if not isinstance(meta, dict):

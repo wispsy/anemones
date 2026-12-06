@@ -101,6 +101,10 @@ class BoundedQueue(Generic[T]):
         self._items.append(item)
         self._wake_one(self._get_waiters)
 
+    def peek_nowait(self) -> T | None:
+        """Inspect the head item without removing it, or return None if empty."""
+        return self._items[0] if self._items else None
+
     def try_get_nowait(self) -> T | None:
         """Pop the next queued item if available, or return None."""
         if self._items:

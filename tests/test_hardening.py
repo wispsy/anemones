@@ -188,8 +188,8 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
             s = await client_mux.open_stream("echo")
             # 200 bytes stays below credit_threshold (256), leaving recv_window=824;
             # sending 900 bytes next exceeds the remaining 824-byte window.
-            await client_mux._enqueue_data(s.stream_id, MUX_DATA, b"a" * 200)
-            await client_mux._enqueue_data(s.stream_id, MUX_DATA, b"b" * 900)
+            await client_mux._enqueue_stream_frame(s, MUX_DATA, b"a" * 200)
+            await client_mux._enqueue_stream_frame(s, MUX_DATA, b"b" * 900)
             with self.assertRaises(StreamResetError):
                 await asyncio.wait_for(s.recv_data(), 2.0)
             await asyncio.wait_for(server_bridge_done.wait(), 2.0)

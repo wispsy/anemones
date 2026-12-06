@@ -1,4 +1,4 @@
-"""Multiplexed AMX1 peer session lifecycle, monotonic stream IDs, and heartbeats."""
+"""Multiplexed AMX1 peer session lifecycle, settings negotiation, DRR scheduling, and heartbeats."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from .errors import (
     StreamLimitError,
     StreamResetError,
 )
-from .flow import BoundedQueue
 from .protocol import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_HEARTBEAT_INTERVAL,
@@ -33,15 +32,19 @@ from .protocol import (
     MUX_PING,
     MUX_PONG,
     MUX_RESET,
+    MUX_SETTINGS,
     FrameIO,
+    SessionSettings,
+    decode_settings,
     encode_frame,
+    encode_settings,
 )
+from .scheduler import DRRScheduler
 from .stream import MuxStream
 from .tls_channel import CarrierError
 from .transport.base import ByteStream
 
 _MAX_CTRL_QUEUE = 512
-_MAX_DATA_QUEUE = 256
 
 
 class MuxSession:
@@ -60,20 +63,27 @@ class MuxSession:
         heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
     ) -> None:
-        if max_streams < 1:
-            raise ValueError("max_streams must be >= 1")
         if heartbeat_interval is not None and heartbeat_interval <= 0:
             raise ValueError("heartbeat_interval must be positive or None")
         if heartbeat_timeout <= 0:
             raise ValueError("heartbeat_timeout must be positive")
 
+        self._local_settings = SessionSettings(
+            max_streams=max_streams,
+            initial_recv_window=initial_window,
+            chunk_size=chunk_size,
+            max_frame_payload=max_frame_payload,
+        )
+        self._peer_settings: SessionSettings | None = None
+        self.negotiated_max_streams = max_streams
+        self.negotiated_chunk_size = chunk_size
+        self.negotiated_max_payload = max_frame_payload
+        self._peer_initial_window = initial_window
+
         self._channel = channel
         self._frame_io = FrameIO(channel, max_payload=max_frame_payload)
         self._server_side = server_side
         self._on_open = on_open
-        self._initial_window = initial_window
-        self._chunk_size = chunk_size
-        self._max_streams = max_streams
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat_timeout = heartbeat_timeout
 
@@ -83,7 +93,7 @@ class MuxSession:
         self._handler_tasks: set[asyncio.Task[None]] = set()
 
         self._ctrl_tx: asyncio.Queue[tuple[int, int, bytes]] = asyncio.Queue(maxsize=_MAX_CTRL_QUEUE)
-        self._data_tx: BoundedQueue[tuple[int, int, bytes]] = BoundedQueue(maxsize=_MAX_DATA_QUEUE)
+        self._scheduler = DRRScheduler(quantum=chunk_size)
         self._tx_wakeup = asyncio.Event()
 
         self._pending_pings: dict[bytes, asyncio.Future[None]] = {}
@@ -103,22 +113,38 @@ class MuxSession:
     def close_error(self) -> BaseException | None:
         return self._error
 
+    @property
+    def peer_settings(self) -> SessionSettings | None:
+        return self._peer_settings
+
     async def start(self, *, timeout: float = 10.0) -> None:
-        """Exchange the AMX1 protocol preamble and launch reader/writer/heartbeat tasks."""
+        """Exchange AMX1 preamble + MUX_SETTINGS and launch reader/writer/heartbeat tasks."""
+        preamble = MUX_MAGIC + encode_frame(0, MUX_SETTINGS, encode_settings(self._local_settings))
         async with asyncio.timeout(timeout):
             await asyncio.gather(
-                self._channel.write(MUX_MAGIC, timeout=timeout),
-                self._verify_preamble(timeout=timeout),
+                self._channel.write(preamble, timeout=timeout),
+                self._read_and_negotiate(timeout=timeout),
             )
         self._writer_task = asyncio.create_task(self._writer_loop())
         self._reader_task = asyncio.create_task(self._reader_loop())
         if self._heartbeat_interval is not None:
             self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 
-    async def _verify_preamble(self, *, timeout: float) -> None:
+    async def _read_and_negotiate(self, *, timeout: float) -> None:
         magic = await self._frame_io.read_exact(len(MUX_MAGIC), timeout=timeout)
         if magic != MUX_MAGIC:
             raise ProtocolViolationError("invalid mux protocol preamble")
+        stream_id, frame_type, payload = await self._frame_io.recv_frame(timeout=timeout)
+        if stream_id != 0 or frame_type != MUX_SETTINGS:
+            raise ProtocolViolationError("expected initial MUX_SETTINGS frame")
+        peer = decode_settings(payload)
+        self._peer_settings = peer
+        self.negotiated_max_streams = min(self._local_settings.max_streams, peer.max_streams)
+        self.negotiated_chunk_size = min(self._local_settings.chunk_size, peer.chunk_size)
+        self.negotiated_max_payload = min(self._local_settings.max_frame_payload, peer.max_frame_payload)
+        self._peer_initial_window = peer.initial_recv_window
+        self._frame_io.max_payload = self.negotiated_max_payload
+        self._scheduler = DRRScheduler(quantum=self.negotiated_chunk_size)
 
     def _enqueue_ctrl(self, stream_id: int, frame_type: int, payload: bytes = b"") -> None:
         if self._closed:
@@ -129,9 +155,9 @@ class MuxSession:
         self._ctrl_tx.put_nowait((stream_id, frame_type, payload))
         self._tx_wakeup.set()
 
-    async def _enqueue_data(
+    async def _enqueue_stream_frame(
         self,
-        stream_id: int,
+        stream: MuxStream,
         frame_type: int,
         payload: bytes,
         *,
@@ -139,22 +165,27 @@ class MuxSession:
     ) -> None:
         if self._closed:
             raise self._error or SessionUnavailableError("mux session closed")
-        self._tx_wakeup.set()
-        await self._data_tx.put((stream_id, frame_type, payload), timeout=timeout)
+        await stream._tx_queue.put((frame_type, payload), timeout=timeout)
         if self._closed:
             raise self._error or SessionUnavailableError("mux session closed")
+        self._scheduler.mark_ready(stream.stream_id)
         self._tx_wakeup.set()
+
+    def _register_stream(self, stream: MuxStream) -> None:
+        self._streams[stream.stream_id] = stream
+        self._scheduler.register_stream(stream.stream_id, stream._tx_queue)
 
     def _maybe_gc_stream(self, stream_id: int) -> None:
         stream = self._streams.get(stream_id)
-        if stream is not None and stream.is_closed:
+        if stream is not None and stream.is_closed and stream.tx_drained:
             self._streams.pop(stream_id, None)
+            self._scheduler.unregister_stream(stream_id)
 
     async def open_stream(self, export_name: str, *, timeout: float = 10.0) -> MuxStream:
         """Open a new multiplexed stream to a named host export."""
         if self._closed:
             raise self._error or SessionUnavailableError("mux session closed")
-        if len(self._streams) >= self._max_streams:
+        if len(self._streams) >= self.negotiated_max_streams:
             raise StreamLimitError("max concurrent streams reached")
         if self._next_stream_id > MAX_STREAM_ID:
             raise StreamLimitError("stream_id_exhausted")
@@ -164,22 +195,22 @@ class MuxSession:
         stream = MuxStream(
             self,
             stream_id,
-            initial_send_window=self._initial_window,
-            initial_recv_window=self._initial_window,
-            chunk_size=self._chunk_size,
+            initial_send_window=self._peer_initial_window,
+            initial_recv_window=self._local_settings.initial_recv_window,
+            chunk_size=self.negotiated_chunk_size,
         )
         loop = asyncio.get_running_loop()
         stream._open_future = loop.create_future()
-        self._streams[stream_id] = stream
+        self._register_stream(stream)
         self._enqueue_ctrl(stream_id, MUX_OPEN, export_name.encode("utf-8"))
         try:
             async with asyncio.timeout(timeout):
                 await stream._open_future
             return stream
         except BaseException:
-            self._streams.pop(stream_id, None)
             if not stream._reset:
                 await stream.reset("open_aborted")
+            self._maybe_gc_stream(stream_id)
             raise
 
     async def _writer_loop(self) -> None:
@@ -188,14 +219,15 @@ class MuxSession:
                 while not self._ctrl_tx.empty():
                     stream_id, frame_type, payload = self._ctrl_tx.get_nowait()
                     await self._channel.write(encode_frame(stream_id, frame_type, payload))
-                queued = self._data_tx.try_get_nowait()
-                if queued is not None:
-                    stream_id, frame_type, payload = queued
+                scheduled = self._scheduler.pop_next()
+                if scheduled is not None:
+                    stream_id, frame_type, payload = scheduled
                     await self._channel.write(encode_frame(stream_id, frame_type, payload))
+                    self._maybe_gc_stream(stream_id)
                     continue
-                if self._ctrl_tx.empty() and self._data_tx.empty:
+                if self._ctrl_tx.empty() and self._scheduler.empty:
                     self._tx_wakeup.clear()
-                    if not self._ctrl_tx.empty() or not self._data_tx.empty or self._closed:
+                    if not self._ctrl_tx.empty() or not self._scheduler.empty or self._closed:
                         continue
                     await self._tx_wakeup.wait()
         except asyncio.CancelledError:
@@ -286,7 +318,7 @@ class MuxSession:
             export_name = payload.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ProtocolViolationError("invalid export name encoding") from exc
-        if len(self._streams) >= self._max_streams:
+        if len(self._streams) >= self.negotiated_max_streams:
             self._enqueue_ctrl(stream_id, MUX_OPEN_ERR, b"stream_limit")
             return
         if self._on_open is None:
@@ -295,11 +327,11 @@ class MuxSession:
         stream = MuxStream(
             self,
             stream_id,
-            initial_send_window=self._initial_window,
-            initial_recv_window=self._initial_window,
-            chunk_size=self._chunk_size,
+            initial_send_window=self._peer_initial_window,
+            initial_recv_window=self._local_settings.initial_recv_window,
+            chunk_size=self.negotiated_chunk_size,
         )
-        self._streams[stream_id] = stream
+        self._register_stream(stream)
         task = asyncio.create_task(self._run_open_handler(stream, export_name))
         self._handler_tasks.add(task)
         task.add_done_callback(self._handler_tasks.discard)
@@ -353,7 +385,7 @@ class MuxSession:
         if self._closed:
             return
         self._closed = True
-        self._data_tx.close(exc)
+        self._scheduler.close(exc)
         self._tx_wakeup.set()
         self._closed_event.set()
         for fut in list(self._pending_pings.values()):

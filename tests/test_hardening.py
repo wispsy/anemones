@@ -17,17 +17,20 @@ from anemones import (
     GatewayServerConfig,
     HostAgent,
     HostPolicy,
+    MuxSession,
+    MuxStream,
     PairedChannelCarrier,
     PeerIdentity,
     SGWMessage,
     SessionGrant,
     StreamProtocolError,
+    StreamResetError,
     TLSChannel,
-    bridge_tcp_over_tls,
+    bridge_stream_with_tcp,
     build_mtls_context,
 )
 from anemones.cli import build_parser, _load_server_tokens, _resolve_gateway_token
-from anemones.stream import FRAME_CLOSE, FRAME_DATA, FRAME_OPEN, FRAME_OPEN_OK, FrameCodec
+from anemones.mux import MUX_DATA
 
 
 class _LoopbackChannelClient:
@@ -145,33 +148,57 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
             host_tls.handshake({"client-a": client_peer}),
             client_tls.handshake({"host-a": host_peer}, expected_device_id="host-a"),
         )
-        try:
-            codec_host = FrameCodec(host_tls)
-            codec_client = FrameCodec(client_tls)
+        server_bridge_done = asyncio.Event()
+        server_bridge_exc: list[BaseException] = []
 
-            async def sink(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-                await reader.read(64)
-                writer.close()
-
-            srv = await asyncio.start_server(sink, "127.0.0.1", 0)
-            port = int(srv.sockets[0].getsockname()[1])
+        async def sink(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
-                r, w = await asyncio.open_connection("127.0.0.1", port)
-                bridge_task = asyncio.create_task(
-                    bridge_tcp_over_tls(codec_host, r, w, initial_window=1024, chunk_size=512)
-                )
-                # 200 bytes stays below credit_threshold (256), leaving recv_window=824;
-                # sending 900 bytes next exceeds the remaining 824-byte window.
-                await codec_client.send_frame(FRAME_DATA, b"a" * 200)
-                await codec_client.send_frame(FRAME_DATA, b"b" * 900)
-                with self.assertRaises(StreamProtocolError):
-                    await asyncio.wait_for(bridge_task, 2.0)
-                w.close()
+                await asyncio.wait_for(reader.read(64), timeout=2.0)
+            except TimeoutError:
+                pass
             finally:
-                srv.close()
-                await srv.wait_closed()
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv = await asyncio.start_server(sink, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+
+        async def on_open(stream: MuxStream, export_name: str) -> None:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            await stream.accept()
+            try:
+                await bridge_stream_with_tcp(stream, r, w)
+            except BaseException as exc:
+                server_bridge_exc.append(exc)
+            finally:
+                w.close()
+                try:
+                    await w.wait_closed()
+                except OSError:
+                    pass
+                server_bridge_done.set()
+
+        host_mux = MuxSession(host_tls, server_side=True, on_open=on_open, initial_window=1024, chunk_size=512, heartbeat_interval=None)
+        client_mux = MuxSession(client_tls, server_side=False, initial_window=1024, chunk_size=512, heartbeat_interval=None)
+        await asyncio.gather(host_mux.start(), client_mux.start())
+        try:
+            s = await client_mux.open_stream("echo")
+            # 200 bytes stays below credit_threshold (256), leaving recv_window=824;
+            # sending 900 bytes next exceeds the remaining 824-byte window.
+            await client_mux._enqueue_data(s.stream_id, MUX_DATA, b"a" * 200)
+            await client_mux._enqueue_data(s.stream_id, MUX_DATA, b"b" * 900)
+            with self.assertRaises(StreamResetError):
+                await asyncio.wait_for(s.recv_data(), 2.0)
+            await asyncio.wait_for(server_bridge_done.wait(), 2.0)
+            self.assertTrue(server_bridge_exc)
+            self.assertIsInstance(server_bridge_exc[0], StreamProtocolError)
         finally:
-            await asyncio.gather(host_tls.close(), client_tls.close())
+            await asyncio.gather(host_mux.close(), client_mux.close())
+            srv.close()
+            await srv.wait_closed()
 
     async def test_half_close_timeout_bounds_unclosed_peer(self) -> None:
         host_crt, host_key = generate_device_cert(self.root, "host-a")
@@ -189,30 +216,45 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
             host_tls.handshake({"client-a": client_peer}),
             client_tls.handshake({"host-a": host_peer}, expected_device_id="host-a"),
         )
-        try:
-            codec_host = FrameCodec(host_tls)
-            codec_client = FrameCodec(client_tls)
+        server_bridge_done = asyncio.Event()
 
-            async def silent_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-                await asyncio.sleep(2.0)
-                writer.close()
-
-            srv = await asyncio.start_server(silent_server, "127.0.0.1", 0)
-            port = int(srv.sockets[0].getsockname()[1])
+        async def silent_server(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
-                r, w = await asyncio.open_connection("127.0.0.1", port)
-                bridge_task = asyncio.create_task(
-                    bridge_tcp_over_tls(codec_host, r, w, half_close_timeout=0.1)
-                )
-                # Remote closes its write half, while local TCP socket stays open
-                await codec_client.send_frame(FRAME_CLOSE)
-                await asyncio.wait_for(bridge_task, 1.0)
-                w.close()
+                await reader.read(64)
             finally:
-                srv.close()
-                await srv.wait_closed()
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv = await asyncio.start_server(silent_server, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+
+        async def on_open(stream: MuxStream, export_name: str) -> None:
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            await stream.accept()
+            try:
+                await bridge_stream_with_tcp(stream, r, w, half_close_timeout=0.1)
+            finally:
+                w.close()
+                try:
+                    await w.wait_closed()
+                except OSError:
+                    pass
+                server_bridge_done.set()
+
+        host_mux = MuxSession(host_tls, server_side=True, on_open=on_open, heartbeat_interval=None)
+        client_mux = MuxSession(client_tls, server_side=False, heartbeat_interval=None)
+        await asyncio.gather(host_mux.start(), client_mux.start())
+        try:
+            s = await client_mux.open_stream("echo")
+            await s.close_write()
+            await asyncio.wait_for(server_bridge_done.wait(), 1.0)
         finally:
-            await asyncio.gather(host_tls.close(), client_tls.close())
+            await asyncio.gather(host_mux.close(), client_mux.close())
+            srv.close()
+            await srv.wait_closed()
 
     async def test_persistent_and_one_shot_forwarding_over_wss(self) -> None:
         srv_crt, srv_key = generate_server_cert(self.root)

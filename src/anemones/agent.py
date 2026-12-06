@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
-import random
+from collections.abc import Callable, Mapping
+import logging
 import ssl
 
+from .bridge import bridge_stream_with_tcp
+from .errors import ProtocolViolationError, SessionUnavailableError, StreamResetError
 from .gateway_client import GatewayClosedError, SGW1Client
 from .identity import AuthenticationError, HostPolicy, PeerIdentity
-from .mux import (
+from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_HEARTBEAT_TIMEOUT,
     DEFAULT_MAX_STREAMS,
-    MuxSession,
-    MuxStream,
-    StreamProtocolError,
-    StreamResetError,
-    bridge_stream_with_tcp,
 )
-from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
+from .reconnect import RetryPolicy
+from .session import MuxSession
+from .stream import MuxStream
+from .tls_channel import PairedChannelCarrier, TLSChannel
+
+logger = logging.getLogger(__name__)
 
 
 class HostAgent:
@@ -38,6 +40,7 @@ class HostAgent:
         max_streams: int = DEFAULT_MAX_STREAMS,
         heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
@@ -49,6 +52,15 @@ class HostAgent:
         self._max_streams = max_streams
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat_timeout = heartbeat_timeout
+        self._on_error = on_error
+
+    def _report_error(self, exc: BaseException) -> None:
+        logger.warning("HostAgent error: %s", type(exc).__name__)
+        if self._on_error is not None:
+            try:
+                self._on_error(exc)
+            except Exception:
+                logger.exception("on_error callback failed")
 
     async def serve_session(
         self,
@@ -87,18 +99,28 @@ class HostAgent:
                     await stream.reject("forbidden")
                     return
                 tcp_writer: asyncio.StreamWriter | None = None
+                stream.attach_task(asyncio.current_task())
                 try:
                     async with asyncio.timeout(timeout):
                         tcp_reader, tcp_writer = await asyncio.open_connection(target.host, target.port)
                 except (OSError, TimeoutError):
                     await stream.reject("connect_failed")
                     return
+                finally:
+                    stream.attach_task(None)
 
                 try:
                     await stream.accept()
                     await bridge_stream_with_tcp(stream, tcp_reader, tcp_writer)
-                except (OSError, EOFError, TimeoutError, StreamResetError, StreamProtocolError, CarrierError):
-                    pass
+                except (
+                    OSError,
+                    EOFError,
+                    TimeoutError,
+                    StreamResetError,
+                    ProtocolViolationError,
+                    SessionUnavailableError,
+                ) as exc:
+                    logger.debug("Host stream %s ended: %s", export_name, type(exc).__name__)
                 finally:
                     if not tcp_writer.is_closing():
                         tcp_writer.close()
@@ -150,7 +172,7 @@ class HostAgent:
         max_backoff: float = 5.0,
     ) -> None:
         """Persistently serve and reconnect multiplexed sessions until stop_event or cancellation."""
-        backoff = initial_backoff
+        retry = RetryPolicy(initial_backoff=initial_backoff, max_backoff=max_backoff)
         while stop_event is None or not stop_event.is_set():
             ready_flag = asyncio.Event()
             try:
@@ -161,7 +183,10 @@ class HostAgent:
                     stop_event=stop_event,
                     _on_mux_ready=ready_flag,
                 )
-                backoff = initial_backoff
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if not await retry.wait_next(stop_event=stop_event, established=True):
+                    break
             except (
                 OSError,
                 EOFError,
@@ -169,22 +194,12 @@ class HostAgent:
                 ssl.SSLError,
                 AuthenticationError,
                 GatewayClosedError,
-                StreamProtocolError,
+                ProtocolViolationError,
                 StreamResetError,
-                CarrierError,
-            ):
+                SessionUnavailableError,
+            ) as exc:
+                self._report_error(exc)
                 if stop_event is not None and stop_event.is_set():
                     break
-                if ready_flag.is_set():
-                    backoff = initial_backoff
-                jitter = random.uniform(0.0, backoff * 0.25)
-                delay = min(max_backoff, backoff + jitter)
-                backoff = min(max_backoff, backoff * 2.0)
-                if stop_event is not None:
-                    try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
-                        break
-                    except TimeoutError:
-                        pass
-                else:
-                    await asyncio.sleep(delay)
+                if not await retry.wait_next(stop_event=stop_event, established=ready_flag.is_set()):
+                    break

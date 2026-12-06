@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import random
+import logging
 import ssl
 
+from .bridge import bridge_stream_with_tcp
+from .errors import (
+    ExportDeniedError,
+    ProtocolViolationError,
+    SessionUnavailableError,
+    StreamLimitError,
+    StreamResetError,
+)
 from .gateway_client import GatewayClientError, GatewayClosedError, SGW1Client
 from .identity import PeerIdentity, validate_identifier
-from .mux import (
+from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_HEARTBEAT_TIMEOUT,
     DEFAULT_MAX_STREAMS,
-    ExportDeniedError,
-    MuxSession,
-    MuxStream,
-    StreamProtocolError,
-    StreamResetError,
-    bridge_stream_with_tcp,
 )
+from .reconnect import RetryPolicy
+from .session import MuxSession
+from .stream import MuxStream
 from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +68,7 @@ class ForwardClient:
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
         initial_backoff: float = 0.05,
         max_backoff: float = 5.0,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
@@ -75,8 +83,8 @@ class ForwardClient:
         self._max_streams = max_streams
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat_timeout = heartbeat_timeout
-        self._initial_backoff = initial_backoff
-        self._max_backoff = max_backoff
+        self._retry = RetryPolicy(initial_backoff=initial_backoff, max_backoff=max_backoff)
+        self._on_error = on_error
 
         self._sgw: SGW1Client | None = None
         self._tls: TLSChannel | None = None
@@ -85,6 +93,14 @@ class ForwardClient:
         self._stop = asyncio.Event()
         self._maintain_task: asyncio.Task[None] | None = None
         self._connect_error: BaseException | None = None
+
+    def _report_error(self, exc: BaseException) -> None:
+        logger.warning("ForwardClient error: %s", type(exc).__name__)
+        if self._on_error is not None:
+            try:
+                self._on_error(exc)
+            except Exception:
+                logger.exception("on_error callback failed")
 
     async def _connect_once(self) -> MuxSession:
         sgw = await SGW1Client.connect(
@@ -126,6 +142,7 @@ class ForwardClient:
         self._tls = tls
         self._mux = mux
         self._connect_error = None
+        self._retry.reset()
         self._ready.set()
         return mux
 
@@ -141,52 +158,53 @@ class ForwardClient:
             await sgw.close()
 
     async def _maintain_loop(self) -> None:
-        backoff = self._initial_backoff
         try:
             while not self._stop.is_set():
+                was_established = False
                 mux = self._mux
                 if mux is not None and not mux.is_closed:
                     await mux.wait_closed()
+                    was_established = True
+                    if mux.close_error is not None:
+                        self._connect_error = mux.close_error
+                        self._report_error(mux.close_error)
                     await self._teardown_current()
                     if not self._auto_reconnect or self._stop.is_set():
                         return
-                    backoff = self._initial_backoff
+                    if not await self._retry.wait_next(stop_event=self._stop, established=True):
+                        return
                 try:
                     await self._connect_once()
-                    backoff = self._initial_backoff
                 except (
                     OSError,
                     EOFError,
                     TimeoutError,
                     ssl.SSLError,
                     GatewayClosedError,
-                    StreamProtocolError,
-                    CarrierError,
+                    ProtocolViolationError,
+                    SessionUnavailableError,
                 ) as exc:
                     self._connect_error = exc
+                    self._report_error(exc)
                     if not self._auto_reconnect or self._stop.is_set():
                         self._ready.set()
                         return
-                    jitter = random.uniform(0.0, backoff * 0.25)
-                    delay = min(self._max_backoff, backoff + jitter)
-                    backoff = min(self._max_backoff, backoff * 2.0)
-                    try:
-                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    if not await self._retry.wait_next(stop_event=self._stop, established=was_established):
                         return
-                    except TimeoutError:
-                        pass
                 except BaseException as exc:
                     self._connect_error = exc
+                    self._report_error(exc)
                     self._ready.set()
                     return
         except asyncio.CancelledError:
             raise
 
     async def start(self, *, wait_connected: bool = True, timeout: float | None = None) -> None:
-        """Connect eagerly to the host over the gateway and start maintenance."""
+        """Connect eagerly (or start background reconnect loop if wait_connected=False)."""
         effective_timeout = self._timeout if timeout is None else timeout
-        await self._connect_once()
-        if self._auto_reconnect:
+        if wait_connected or not self._auto_reconnect:
+            await self._connect_once()
+        if self._auto_reconnect and self._maintain_task is None:
             self._maintain_task = asyncio.create_task(self._maintain_loop())
         if wait_connected:
             async with asyncio.timeout(effective_timeout):
@@ -195,7 +213,7 @@ class ForwardClient:
                 raise self._connect_error
 
     async def open_stream(self, export_name: str, *, timeout: float | None = None) -> MuxStream:
-        """Open a multiplexed stream to export_name, waiting for reconnect if needed."""
+        """Open a multiplexed stream; retries only on session-level unavailability."""
         effective_timeout = self._timeout if timeout is None else timeout
         async with asyncio.timeout(effective_timeout):
             while not self._stop.is_set():
@@ -203,19 +221,23 @@ class ForwardClient:
                 if mux is not None and not mux.is_closed:
                     try:
                         return await mux.open_stream(export_name, timeout=effective_timeout)
-                    except (CarrierError, StreamResetError, StreamProtocolError):
+                    except SessionUnavailableError:
                         if not self._auto_reconnect:
                             raise
-                        await self._ready.wait()
-                        continue
+                        if mux.is_closed:
+                            self._ready.clear()
+                    except StreamResetError:
+                        # Retry only if the underlying session itself dropped mid-open.
+                        if not self._auto_reconnect or not mux.is_closed:
+                            raise
+                        self._ready.clear()
                 if not self._auto_reconnect:
                     raise self._connect_error or CarrierError("forward_client_not_connected")
-                self._ready.clear()
-                if self._mux is not None and not self._mux.is_closed:
-                    continue
-                await self._ready.wait()
-                if self._mux is None and self._connect_error is not None and not self._auto_reconnect:
-                    raise self._connect_error
+                if self._mux is None or self._mux.is_closed:
+                    self._ready.clear()
+                    await self._ready.wait()
+                    if self._mux is None and self._connect_error is not None and not self._auto_reconnect:
+                        raise self._connect_error
         raise CarrierError("forward_client_closed")
 
     async def close(self) -> None:
@@ -302,6 +324,7 @@ class ForwardListener:
         max_streams: int = DEFAULT_MAX_STREAMS,
         heartbeat_interval: float | None = DEFAULT_HEARTBEAT_INTERVAL,
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
+        on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
         if forwards is not None:
             if not forwards:
@@ -313,6 +336,8 @@ class ForwardListener:
             raise ValueError("either export_name or forwards must be provided")
 
         self._once = once
+        self._max_streams = max_streams
+        self._on_error = on_error
         self._client = ForwardClient(
             gateway_url=gateway_url,
             gateway_token=gateway_token,
@@ -327,6 +352,7 @@ class ForwardListener:
             max_streams=max_streams,
             heartbeat_interval=heartbeat_interval,
             heartbeat_timeout=heartbeat_timeout,
+            on_error=on_error,
         )
         self._servers: list[asyncio.Server] = []
         self._stream_tasks: set[asyncio.Task[None]] = set()
@@ -340,9 +366,9 @@ class ForwardListener:
         """Expose the underlying persistent ForwardClient."""
         return self._client
 
-    async def start(self) -> tuple[str, int]:
+    async def start(self, *, wait_connected: bool = True) -> tuple[str, int]:
         """Connect the persistent mTLS mux client eagerly and bind all local listeners."""
-        await self._client.start()
+        await self._client.start(wait_connected=wait_connected)
         addrs: list[tuple[str, int]] = []
         try:
             for spec in self._specs:
@@ -363,7 +389,9 @@ class ForwardListener:
         return self.address
 
     def _on_accept(self, spec: ForwardSpec, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        if self._once and self._accepted:
+        if (self._once and self._accepted) or len(self._stream_tasks) >= self._max_streams:
+            if not self._once and len(self._stream_tasks) >= self._max_streams:
+                logger.warning("ForwardListener rejected connection: max_streams=%d reached", self._max_streams)
             writer.close()
             return
         self._accepted = True
@@ -389,10 +417,16 @@ class ForwardListener:
             ExportDeniedError,
             GatewayClientError,
             StreamResetError,
-            StreamProtocolError,
-            CarrierError,
-        ):
-            pass
+            StreamLimitError,
+            ProtocolViolationError,
+            SessionUnavailableError,
+        ) as exc:
+            logger.debug("Forward stream %s ended: %s", spec.export_name, type(exc).__name__)
+            if self._on_error is not None and not isinstance(exc, (EOFError, ConnectionResetError, BrokenPipeError)):
+                try:
+                    self._on_error(exc)
+                except Exception:
+                    logger.exception("on_error callback failed")
         finally:
             if stream is not None and not stream.is_closed:
                 await stream.reset("local_closed")

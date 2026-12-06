@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 from .agent import HostAgent
+from .bridge import bridge_stream_with_tcp
 from .cli import main
 from .client import ForwardClient, ForwardListener, ForwardSpec, ForwardTunnel, open_forward_tunnel
+from .errors import (
+    ExportDeniedError,
+    ProtocolViolationError,
+    SessionUnavailableError,
+    StreamLimitError,
+    StreamProtocolError,
+    StreamResetError,
+)
+from .flow import BoundedQueue
 from .gateway_client import (
     GatewayClientError,
     GatewayClosedError,
@@ -23,19 +33,15 @@ from .identity import (
     load_cert_fingerprint,
     pem_cert_fingerprint,
 )
-from .mux import (
-    ExportDeniedError,
-    MuxSession,
-    MuxStream,
-    StreamProtocolError,
-    StreamResetError,
-    bridge_stream_with_tcp,
-)
+from .reconnect import RetryPolicy
 from .server import GatewayServer, GatewayServerConfig, SessionGrant, create_gateway_app
+from .session import MuxSession
+from .stream import MuxStream
 from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
 
 __all__ = [
     "AuthenticationError",
+    "BoundedQueue",
     "CarrierError",
     "ExportDeniedError",
     "ExportTarget",
@@ -55,9 +61,13 @@ __all__ = [
     "MuxStream",
     "PairedChannelCarrier",
     "PeerIdentity",
+    "ProtocolViolationError",
+    "RetryPolicy",
     "SGW1Client",
     "SGWMessage",
     "SessionGrant",
+    "SessionUnavailableError",
+    "StreamLimitError",
     "StreamProtocolError",
     "StreamResetError",
     "TLSChannel",

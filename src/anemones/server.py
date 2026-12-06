@@ -7,11 +7,15 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 import hmac
 import ssl
+from typing import TYPE_CHECKING, Any
 
 from serve_asgi import Config as AsgiConfig, Server as AsgiServer
 from serve_gateway import Gateway, GatewayApp, Limits, NetworkLimits, PrincipalLimits, QuotaPolicy
 
 from .identity import validate_identifier
+
+if TYPE_CHECKING:
+    from .registry import DeviceRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,8 +46,9 @@ class SessionGrant:
 class GatewayServerConfig:
     """Configuration for the reference Anemones gateway server."""
 
-    tokens: Mapping[str, str]
-    sessions: Mapping[str, SessionGrant]
+    tokens: Mapping[str, str] = field(default_factory=dict)
+    sessions: Mapping[str, SessionGrant] = field(default_factory=dict)
+    registry: DeviceRegistry | None = None
     host: str = "127.0.0.1"
     port: int = 0
     allow_missing_origin: bool = True
@@ -64,12 +69,13 @@ class GatewayServerConfig:
 
 
 def create_gateway_app(config: GatewayServerConfig) -> GatewayApp:
-    """Build a GatewayApp enforcing Bearer token auth and directional session channels."""
+    """Build a GatewayApp enforcing Bearer/JWT auth, revocation checks, and directional channels."""
     token_entries = tuple((token.encode("utf-8"), peer) for token, peer in config.tokens.items())
     channel_rules: dict[str, tuple[str, str]] = {}
     for grant in config.sessions.values():
         channel_rules[grant.c2h_channel] = (grant.client_peer, grant.host_peer)
         channel_rules[grant.h2c_channel] = (grant.host_peer, grant.client_peer)
+    registry = config.registry
 
     async def authenticate(scope) -> str | None:
         headers = {k.lower(): v for k, v in scope.get("headers", ())}
@@ -81,9 +87,26 @@ def create_gateway_app(config: GatewayServerConfig) -> GatewayApp:
         for expected_bytes, peer in token_entries:
             if hmac.compare_digest(supplied, expected_bytes):
                 matched = peer
-        return matched
+        if matched is not None:
+            if registry is not None and registry.get_device(matched) is not None and registry.is_device_revoked(matched):
+                return None
+            return matched
+        if registry is not None:
+            try:
+                tok_str = supplied.decode("ascii")
+            except UnicodeDecodeError:
+                return None
+            claims = registry.verify_gateway_token(tok_str)
+            if claims is not None:
+                return claims.device_id
+        return None
 
     async def authorize(peer: str, action: str, channel: str) -> bool:
+        if registry is not None:
+            if registry.get_device(peer) is not None and registry.is_device_revoked(peer):
+                return False
+            if registry.authorize_gateway_channel(peer, action, channel):
+                return True
         rule = channel_rules.get(channel)
         if rule is None:
             return False

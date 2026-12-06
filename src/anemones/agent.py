@@ -9,7 +9,7 @@ import ssl
 
 from .bridge import bridge_stream_with_tcp
 from .errors import ProtocolViolationError, SessionUnavailableError, StreamResetError
-from .gateway_client import GatewayClosedError, SGW1Client
+from .gateway_client import GatewayClientError, SGW1Client
 from .identity import AuthenticationError, HostPolicy, PeerIdentity
 from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL,
@@ -17,9 +17,11 @@ from .protocol import (
     DEFAULT_MAX_STREAMS,
 )
 from .reconnect import RetryPolicy
+from .registry import DeviceRegistry
+from .resources import DEFAULT_NAMESPACE, Resource, ResourceDescriptor
 from .session import MuxSession
 from .stream import MuxStream
-from .tls_channel import PairedChannelCarrier, TLSChannel
+from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +33,12 @@ class HostAgent:
         self,
         *,
         gateway_url: str,
-        gateway_token: str,
+        gateway_token: str | None = None,
         host_ssl_context: ssl.SSLContext,
-        trusted_clients: Mapping[str, PeerIdentity],
-        policy: HostPolicy,
+        trusted_clients: Mapping[str, PeerIdentity] | None = None,
+        policy: HostPolicy | None = None,
+        registry: DeviceRegistry | None = None,
+        host_device_id: str | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
         allow_insecure_ws: bool = False,
         max_streams: int = DEFAULT_MAX_STREAMS,
@@ -42,11 +46,17 @@ class HostAgent:
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
+        if registry is None and (policy is None or trusted_clients is None or gateway_token is None):
+            raise ValueError("HostAgent requires either registry or (gateway_token, trusted_clients, policy)")
+        if gateway_token is None and (registry is None or host_device_id is None):
+            raise ValueError("host_device_id is required when minting gateway tokens from registry")
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
         self._host_ssl_context = host_ssl_context
-        self._trusted_clients = dict(trusted_clients)
+        self._trusted_clients = dict(trusted_clients) if trusted_clients is not None else {}
         self._policy = policy
+        self._registry = registry
+        self._host_device_id = host_device_id
         self._gateway_ssl_context = gateway_ssl_context
         self._allow_insecure_ws = allow_insecure_ws
         self._max_streams = max_streams
@@ -62,6 +72,43 @@ class HostAgent:
             except Exception:
                 logger.exception("on_error callback failed")
 
+    def _resolve_gateway_token(self, session_id: str) -> str:
+        if self._gateway_token is not None:
+            return self._gateway_token
+        assert self._registry is not None and self._host_device_id is not None
+        return self._registry.issue_gateway_token(self._host_device_id, session_id)
+
+    def _resolve_trusted_clients(self) -> dict[str, PeerIdentity]:
+        if self._registry is not None:
+            peers = self._registry.trusted_peers(role="client")
+            for did, peer in self._trusted_clients.items():
+                if self._registry.get_device(did) is None:
+                    peers.setdefault(did, peer)
+            return peers
+        return dict(self._trusted_clients)
+
+    def _static_descriptors(self, peer_device_id: str) -> tuple[ResourceDescriptor, ...]:
+        if self._policy is None:
+            return ()
+        allowed = self._policy.peer_grants.get(peer_device_id, frozenset())
+        owner = self._host_device_id or "host"
+        descriptors: list[ResourceDescriptor] = []
+        for export_name in sorted(allowed):
+            target = self._policy.exports.get(export_name)
+            if target is None:
+                continue
+            descriptors.append(
+                Resource(
+                    resource_id=target.name,
+                    name=target.name,
+                    owner_device_id=owner,
+                    target_host=target.host,
+                    target_port=target.port,
+                    namespace=DEFAULT_NAMESPACE,
+                ).to_descriptor()
+            )
+        return tuple(descriptors)
+
     async def serve_session(
         self,
         session_id: str,
@@ -72,10 +119,11 @@ class HostAgent:
         _on_mux_ready: asyncio.Event | None = None,
     ) -> None:
         """Connect, authenticate client mTLS, and serve multiplexed export streams until closed."""
+        token = self._resolve_gateway_token(session_id)
         client = await SGW1Client.connect(
             self._gateway_url,
             ssl_context=self._gateway_ssl_context,
-            headers={"Authorization": f"Bearer {self._gateway_token}"},
+            headers={"Authorization": f"Bearer {token}"},
             connect_timeout=timeout,
             allow_insecure_ws=self._allow_insecure_ws,
         )
@@ -86,24 +134,80 @@ class HostAgent:
         )
         tls = TLSChannel(carrier, self._host_ssl_context, server_side=True)
         mux: MuxSession | None = None
+        unsub_revocations: Callable[[], None] | None = None
         try:
-            peer = await tls.handshake(
-                self._trusted_clients,
-                expected_device_id=expected_client_id,
-                timeout=timeout,
-            )
+            trusted = self._resolve_trusted_clients()
+            try:
+                peer = await tls.handshake(
+                    trusted,
+                    expected_device_id=expected_client_id,
+                    timeout=timeout,
+                )
+            except AuthenticationError as exc:
+                if self._registry is not None:
+                    self._registry.audit_log.append(
+                        actor=expected_client_id or "unknown",
+                        action="session.denied",
+                        target=session_id,
+                        outcome="denied",
+                        details={"reason": str(exc), "host_device_id": self._host_device_id},
+                    )
+                raise
+
+            if self._registry is not None:
+                self._registry.audit_log.append(
+                    actor=peer.device_id,
+                    action="session.admitted",
+                    target=session_id,
+                    details={"host_device_id": self._host_device_id},
+                )
+
+            active_grants: dict[int, str] = {}
+            grant_stream_counts: dict[str, int] = {}
+            revocation_tasks: set[asyncio.Task[None]] = set()
+            loop = asyncio.get_running_loop()
 
             async def handle_open(stream: MuxStream, export_name: str) -> None:
-                target = self._policy.authorize_export(peer.device_id, export_name)
-                if target is None:
-                    await stream.reject("forbidden")
-                    return
+                grant_id: str | None = None
+                if self._registry is not None:
+                    auth = self._registry.authorize_access(
+                        peer.device_id,
+                        export_name,
+                        host_device_id=self._host_device_id,
+                        action="connect",
+                        record_audit=True,
+                    )
+                    if auth is None:
+                        await stream.reject("forbidden")
+                        return
+                    resource, grant = auth
+                    if grant.max_streams is not None and grant_stream_counts.get(grant.grant_id, 0) >= grant.max_streams:
+                        await stream.reject("stream_limit")
+                        return
+                    grant_id = grant.grant_id
+                    active_grants[stream.stream_id] = grant_id
+                    grant_stream_counts[grant_id] = grant_stream_counts.get(grant_id, 0) + 1
+                    target = resource.to_export_target()
+                else:
+                    assert self._policy is not None
+                    resolved = self._policy.authorize_export(peer.device_id, export_name)
+                    if resolved is None:
+                        await stream.reject("forbidden")
+                        return
+                    target = resolved
+
                 tcp_writer: asyncio.StreamWriter | None = None
                 stream.attach_task(asyncio.current_task())
                 try:
                     async with asyncio.timeout(timeout):
                         tcp_reader, tcp_writer = await asyncio.open_connection(target.host, target.port)
                 except (OSError, TimeoutError):
+                    if grant_id is not None:
+                        active_grants.pop(stream.stream_id, None)
+                        if grant_stream_counts.get(grant_id, 0) <= 1:
+                            grant_stream_counts.pop(grant_id, None)
+                        else:
+                            grant_stream_counts[grant_id] -= 1
                     await stream.reject("connect_failed")
                     return
                 finally:
@@ -122,6 +226,12 @@ class HostAgent:
                 ) as exc:
                     logger.debug("Host stream %s ended: %s", export_name, type(exc).__name__)
                 finally:
+                    if grant_id is not None:
+                        active_grants.pop(stream.stream_id, None)
+                        if grant_stream_counts.get(grant_id, 0) <= 1:
+                            grant_stream_counts.pop(grant_id, None)
+                        else:
+                            grant_stream_counts[grant_id] -= 1
                     if not tcp_writer.is_closing():
                         tcp_writer.close()
                         try:
@@ -130,14 +240,49 @@ class HostAgent:
                         except (OSError, TimeoutError):
                             pass
 
+            def handle_discover() -> tuple[ResourceDescriptor, ...]:
+                if self._registry is not None:
+                    return self._registry.discover_resources(
+                        peer.device_id,
+                        host_device_id=self._host_device_id,
+                    )
+                return self._static_descriptors(peer.device_id)
+
             mux = MuxSession(
                 tls,
                 server_side=True,
                 on_open=handle_open,
+                on_discover=handle_discover,
                 max_streams=self._max_streams,
                 heartbeat_interval=self._heartbeat_interval,
                 heartbeat_timeout=self._heartbeat_timeout,
             )
+
+            if self._registry is not None:
+                def _on_revocation(kind: str, target_id: str, reason: str) -> None:
+                    if mux is None or mux.is_closed:
+                        return
+                    if kind == "device" and (target_id == peer.device_id or target_id == self._host_device_id):
+                        task = loop.create_task(
+                            mux.close(notify_peer=True, error=CarrierError(f"device_revoked:{reason}"))
+                        )
+                        revocation_tasks.add(task)
+                        task.add_done_callback(revocation_tasks.discard)
+                    elif kind == "session" and target_id == session_id:
+                        task = loop.create_task(
+                            mux.close(notify_peer=True, error=CarrierError(f"session_revoked:{reason}"))
+                        )
+                        revocation_tasks.add(task)
+                        task.add_done_callback(revocation_tasks.discard)
+                    elif kind == "grant":
+                        victim_ids = [sid for sid, gid in active_grants.items() if gid == target_id]
+                        for sid in victim_ids:
+                            task = loop.create_task(mux.revoke_stream(sid, reason=f"grant_revoked:{reason}"))
+                            revocation_tasks.add(task)
+                            task.add_done_callback(revocation_tasks.discard)
+
+                unsub_revocations = self._registry.subscribe_revocations(_on_revocation)
+
             await mux.start(timeout=timeout)
             if _on_mux_ready is not None:
                 _on_mux_ready.set()
@@ -154,7 +299,11 @@ class HostAgent:
                         if not t.done():
                             t.cancel()
                     await asyncio.gather(closed_task, stop_task, return_exceptions=True)
+            if revocation_tasks:
+                await asyncio.gather(*list(revocation_tasks), return_exceptions=True)
         finally:
+            if unsub_revocations is not None:
+                unsub_revocations()
             if mux is not None:
                 await mux.close(notify_peer=True)
             else:
@@ -192,8 +341,8 @@ class HostAgent:
                 EOFError,
                 TimeoutError,
                 ssl.SSLError,
-                AuthenticationError,
-                GatewayClosedError,
+                PermissionError,
+                GatewayClientError,
                 ProtocolViolationError,
                 StreamResetError,
                 SessionUnavailableError,

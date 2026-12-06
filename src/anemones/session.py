@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+import inspect
+import json
 import secrets
+from typing import Any
 
 from .errors import (
     ExportDeniedError,
@@ -24,6 +27,9 @@ from .protocol import (
     MUX_CLOSE,
     MUX_CREDIT,
     MUX_DATA,
+    MUX_DISCOVER,
+    MUX_DISCOVER_ERR,
+    MUX_DISCOVER_OK,
     MUX_GOAWAY,
     MUX_MAGIC,
     MUX_OPEN,
@@ -39,12 +45,17 @@ from .protocol import (
     encode_frame,
     encode_settings,
 )
+from .resources import ResourceDescriptor
 from .scheduler import DRRScheduler
 from .stream import MuxStream
 from .tls_channel import CarrierError
 from .transport.base import ByteStream
 
 _MAX_CTRL_QUEUE = 512
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"invalid JSON constant: {token}")
 
 
 class MuxSession:
@@ -56,6 +67,7 @@ class MuxSession:
         *,
         server_side: bool,
         on_open: Callable[[MuxStream, str], Awaitable[None]] | None = None,
+        on_discover: Callable[[], Awaitable[Sequence[ResourceDescriptor]] | Sequence[ResourceDescriptor]] | None = None,
         initial_window: int = DEFAULT_STREAM_WINDOW,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         max_streams: int = DEFAULT_MAX_STREAMS,
@@ -84,6 +96,7 @@ class MuxSession:
         self._frame_io = FrameIO(channel, max_payload=max_frame_payload)
         self._server_side = server_side
         self._on_open = on_open
+        self._on_discover = on_discover
         self._heartbeat_interval = heartbeat_interval
         self._heartbeat_timeout = heartbeat_timeout
 
@@ -97,6 +110,7 @@ class MuxSession:
         self._tx_wakeup = asyncio.Event()
 
         self._pending_pings: dict[bytes, asyncio.Future[None]] = {}
+        self._pending_discovers: dict[bytes, asyncio.Future[tuple[ResourceDescriptor, ...]]] = {}
         self._closed = False
         self._closed_event = asyncio.Event()
         self._error: BaseException | None = None
@@ -304,8 +318,62 @@ class MuxSession:
                 fut.set_result(None)
         elif frame_type == MUX_GOAWAY:
             self._abort_session(CarrierError("peer_goaway"))
+        elif frame_type == MUX_DISCOVER:
+            if len(payload) != 8:
+                raise ProtocolViolationError("DISCOVER payload must be an 8-byte nonce")
+            task = asyncio.create_task(self._run_discover_handler(payload))
+            self._handler_tasks.add(task)
+            task.add_done_callback(self._handler_tasks.discard)
+        elif frame_type == MUX_DISCOVER_OK:
+            if len(payload) < 8:
+                raise ProtocolViolationError("DISCOVER_OK payload too short")
+            nonce, body = payload[:8], payload[8:]
+            fut = self._pending_discovers.get(nonce)
+            if fut is not None and not fut.done():
+                try:
+                    raw = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
+                    if not isinstance(raw, list):
+                        raise ValueError("expected JSON array of descriptors")
+                    descriptors = tuple(ResourceDescriptor.from_dict(item) for item in raw)
+                except Exception as exc:
+                    fut.set_exception(ProtocolViolationError(f"invalid DISCOVER_OK payload: {exc}"))
+                else:
+                    fut.set_result(descriptors)
+        elif frame_type == MUX_DISCOVER_ERR:
+            if len(payload) < 8:
+                raise ProtocolViolationError("DISCOVER_ERR payload too short")
+            nonce, reason_bytes = payload[:8], payload[8:]
+            fut = self._pending_discovers.get(nonce)
+            if fut is not None and not fut.done():
+                reason = reason_bytes.decode("utf-8", errors="replace") or "discover_failed"
+                fut.set_exception(ExportDeniedError(reason))
         else:
             raise ProtocolViolationError(f"unknown session frame type {frame_type}")
+
+    async def _run_discover_handler(self, nonce: bytes) -> None:
+        if self._on_discover is None:
+            self._enqueue_ctrl(0, MUX_DISCOVER_ERR, nonce + b"unsupported")
+            return
+        try:
+            result = self._on_discover()
+            if inspect.isawaitable(result):
+                descriptors = await result
+            else:
+                descriptors = result
+            encoded = json.dumps(
+                [d.to_dict() for d in descriptors],
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        except Exception as exc:
+            msg = (str(exc) or type(exc).__name__).encode("utf-8", errors="replace")[:256]
+            self._enqueue_ctrl(0, MUX_DISCOVER_ERR, nonce + msg)
+            return
+        if len(nonce) + len(encoded) > self.negotiated_max_payload:
+            self._enqueue_ctrl(0, MUX_DISCOVER_ERR, nonce + b"payload_too_large")
+            return
+        self._enqueue_ctrl(0, MUX_DISCOVER_OK, nonce + encoded)
 
     def _handle_open(self, stream_id: int, payload: bytes) -> None:
         expected_parity = 1 if self._server_side else 0
@@ -364,6 +432,35 @@ class MuxSession:
         finally:
             self._pending_pings.pop(nonce, None)
 
+    async def discover_resources(self, *, timeout: float = 5.0) -> tuple[ResourceDescriptor, ...]:
+        """Request authorized named resource descriptors over this authenticated AMX1 session."""
+        if self._closed:
+            raise self._error or SessionUnavailableError("mux session closed")
+        nonce = secrets.token_bytes(8)
+        while nonce in self._pending_discovers:
+            nonce = secrets.token_bytes(8)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[ResourceDescriptor, ...]] = loop.create_future()
+        self._pending_discovers[nonce] = fut
+        self._enqueue_ctrl(0, MUX_DISCOVER, nonce)
+        try:
+            async with asyncio.timeout(timeout):
+                return await fut
+        finally:
+            self._pending_discovers.pop(nonce, None)
+
+    def get_stream(self, stream_id: int) -> MuxStream | None:
+        """Look up an active stream by ID."""
+        return self._streams.get(stream_id)
+
+    async def revoke_stream(self, stream_id: int, *, reason: str = "revoked") -> bool:
+        """Reset an active stream cleanly on revocation."""
+        stream = self._streams.get(stream_id)
+        if stream is None:
+            return False
+        await stream.reset(reason)
+        return True
+
     async def _heartbeat_loop(self) -> None:
         assert self._heartbeat_interval is not None
         try:
@@ -392,6 +489,10 @@ class MuxSession:
             if not fut.done():
                 fut.set_exception(exc)
         self._pending_pings.clear()
+        for dfut in list(self._pending_discovers.values()):
+            if not dfut.done():
+                dfut.set_exception(exc)
+        self._pending_discovers.clear()
         for stream in list(self._streams.values()):
             stream._fail_local(exc)
         self._streams.clear()
@@ -400,15 +501,15 @@ class MuxSession:
         """Wait until the MuxSession terminates."""
         await self._closed_event.wait()
 
-    async def close(self, *, notify_peer: bool = True) -> None:
+    async def close(self, *, notify_peer: bool = True, error: BaseException | None = None) -> None:
         """Gracefully shut down the MuxSession, streams, and underlying ByteStream."""
         if notify_peer and not self._closed:
             try:
                 async with asyncio.timeout(0.5):
                     await self._channel.write(encode_frame(0, MUX_GOAWAY), timeout=0.5)
-            except (CarrierError, SessionUnavailableError, OSError, TimeoutError):
+            except Exception:
                 pass
-        self._abort_session(CarrierError("mux_session_closed"))
+        self._abort_session(error or CarrierError("mux_session_closed"))
         tasks = [t for t in (self._heartbeat_task, self._reader_task, self._writer_task) if t is not None]
         tasks.extend(self._handler_tasks)
         for task in tasks:

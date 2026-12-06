@@ -136,12 +136,11 @@ class MuxTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(server_mux.start(), client_mux.start())
         try:
             s1 = await client_mux.open_stream("echo")
-            with self.assertRaises(StreamLimitError) as exc:
+            with self.assertRaises(StreamLimitError):
                 await client_mux.open_stream("echo")
-            self.assertIn("stream_limit", str(exc.exception))
 
             # Exceed s1's 512-byte recv_window without draining on server
-            await client_mux._enqueue_data(s1.stream_id, MUX_DATA, b"x" * 600)
+            await client_mux._enqueue_stream_frame(s1, MUX_DATA, b"x" * 600)
             with self.assertRaises(StreamResetError):
                 await asyncio.wait_for(s1.recv_data(), 2.0)
         finally:

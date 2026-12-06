@@ -136,8 +136,8 @@ class V021RegressionTests(unittest.IsolatedAsyncioTestCase):
             client_mux._writer_task.cancel()
             await asyncio.gather(client_mux._writer_task, return_exceptions=True)
 
-            while not client_mux._data_tx.full:
-                client_mux._data_tx.try_put((s.stream_id, 0x04, b"x"))
+            while not s._tx_queue.full:
+                s._tx_queue.try_put((0x04, b"x"))
 
             blocked_send = asyncio.create_task(s.send_data(b"hello", timeout=None))
             await asyncio.sleep(0.02)

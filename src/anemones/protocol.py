@@ -1,7 +1,8 @@
-"""AMX1 binary protocol constants, framing, and reader."""
+"""AMX1 binary protocol constants, settings negotiation, framing, and reader."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import struct
 
 from .errors import ProtocolViolationError
@@ -28,6 +29,52 @@ DEFAULT_MAX_STREAMS = 64
 DEFAULT_HEARTBEAT_INTERVAL = 15.0
 DEFAULT_HEARTBEAT_TIMEOUT = 5.0
 MAX_STREAM_ID = 0xFFFF_FFFF
+
+_SETTINGS_STRUCT = struct.Struct("!IIII")
+
+
+@dataclass(frozen=True, slots=True)
+class SessionSettings:
+    """Per-session limits advertised during AMX1 handshake."""
+
+    max_streams: int = DEFAULT_MAX_STREAMS
+    initial_recv_window: int = DEFAULT_STREAM_WINDOW
+    chunk_size: int = DEFAULT_CHUNK_SIZE
+    max_frame_payload: int = MAX_FRAME_PAYLOAD
+
+    def __post_init__(self) -> None:
+        if self.max_streams < 1 or self.max_streams > 65_535:
+            raise ValueError("max_streams must be between 1 and 65535")
+        if self.initial_recv_window < 512:
+            raise ValueError("initial_recv_window must be >= 512")
+        if self.chunk_size < 256 or self.max_frame_payload < self.chunk_size:
+            raise ValueError("invalid chunk_size or max_frame_payload")
+
+
+def encode_settings(settings: SessionSettings) -> bytes:
+    """Serialize SessionSettings into a 16-byte AMX1 settings payload."""
+    return _SETTINGS_STRUCT.pack(
+        settings.max_streams,
+        settings.initial_recv_window,
+        settings.chunk_size,
+        settings.max_frame_payload,
+    )
+
+
+def decode_settings(payload: bytes) -> SessionSettings:
+    """Decode and validate a peer's 16-byte AMX1 settings payload."""
+    if len(payload) != _SETTINGS_STRUCT.size:
+        raise ProtocolViolationError("invalid AMX1 settings payload length")
+    max_streams, initial_window, chunk_size, max_payload = _SETTINGS_STRUCT.unpack(payload)
+    try:
+        return SessionSettings(
+            max_streams=max_streams,
+            initial_recv_window=initial_window,
+            chunk_size=chunk_size,
+            max_frame_payload=max_payload,
+        )
+    except ValueError as exc:
+        raise ProtocolViolationError(f"invalid peer AMX1 settings: {exc}") from exc
 
 
 def encode_frame(stream_id: int, frame_type: int, payload: bytes = b"") -> bytes:

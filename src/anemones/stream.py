@@ -1,4 +1,4 @@
-"""AMX1 stream state, durable EOF, credit accounting, and per-stream task ownership."""
+"""AMX1 stream state, durable EOF, credit accounting, and per-stream outbound queue."""
 
 from __future__ import annotations
 
@@ -51,6 +51,9 @@ class MuxStream:
         self._recv_queue: BoundedQueue[bytes] = BoundedQueue(
             maxsize=max(16, (initial_recv_window // 512) + 8)
         )
+        self._tx_queue: BoundedQueue[tuple[int, bytes]] = BoundedQueue(
+            maxsize=max(8, (initial_send_window // max(1, chunk_size)) + 4)
+        )
         self._open_future: asyncio.Future[None] | None = None
         self._handler_task: asyncio.Task[None] | None = None
         self._local_write_closed = False
@@ -61,6 +64,10 @@ class MuxStream:
     @property
     def is_closed(self) -> bool:
         return self._reset or (self._local_write_closed and self._remote_write_closed)
+
+    @property
+    def tx_drained(self) -> bool:
+        return self._reset or self._tx_queue.empty
 
     def attach_task(self, task: asyncio.Task[None] | None) -> None:
         """Bind a host handler task so remote reset cancels pending work immediately."""
@@ -101,6 +108,7 @@ class MuxStream:
         if self._open_future is not None and not self._open_future.done():
             self._open_future.set_exception(exc)
         self._recv_queue.close(exc)
+        self._tx_queue.close(exc)
         if (
             self._handler_task is not None
             and not self._handler_task.done()
@@ -120,7 +128,7 @@ class MuxStream:
         self._fail_local(err)
 
     async def send_data(self, data: bytes, *, timeout: float | None = 10.0) -> None:
-        """Send payload bytes under per-stream send window bounds."""
+        """Send payload bytes under per-stream send window and fair DRR queue bounds."""
         if not data:
             return
         offset = 0
@@ -145,7 +153,7 @@ class MuxStream:
             self._send_window -= take
             if self._send_window <= 0:
                 self._send_window_event.clear()
-            await self._session._enqueue_data(self.stream_id, MUX_DATA, piece, timeout=timeout)
+            await self._session._enqueue_stream_frame(self, MUX_DATA, piece, timeout=timeout)
 
     async def recv_data(self, *, timeout: float | None = None) -> bytes:
         """Read next chunk from the stream; returns b'' durably after remote close."""
@@ -168,7 +176,7 @@ class MuxStream:
             return
         self._local_write_closed = True
         try:
-            await self._session._enqueue_data(self.stream_id, MUX_CLOSE, b"", timeout=5.0)
+            await self._session._enqueue_stream_frame(self, MUX_CLOSE, b"", timeout=5.0)
         except (StreamResetError, TimeoutError, OSError):
             pass
         self._session._maybe_gc_stream(self.stream_id)

@@ -165,6 +165,10 @@ class WebSocketConformanceTests(unittest.IsolatedAsyncioTestCase):
             _ws_server_frame(0x2, b"BAD!" + b"\x00\x02{}"),  # invalid SGW1 magic
             _ws_server_frame(0x2, b"SGW1" + struct.pack("!H", 50) + b"{}"),  # truncated SGW1 metadata
             _ws_server_frame(0x2, b"SGW1" + struct.pack("!H", 3) + b"{no"),  # invalid SGW1 JSON
+            _ws_server_frame(0x2, b"SGW1" + struct.pack("!H", 2) + b"[]"),  # non-object JSON metadata
+            _ws_server_frame(0x2, b"SGW1" + struct.pack("!H", 8) + b'{"v":NaN}'),  # non-finite NaN constant
+            _ws_server_frame(0x3, b"reserved-data-op"),  # reserved non-control opcode
+            _ws_server_frame(0xB, b"reserved-ctrl-op"),  # reserved control opcode
             _ws_server_frame(0x2, b"x" * 300),  # exceeds max_frame_bytes=256
         ]
 
@@ -199,6 +203,74 @@ class WebSocketConformanceTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 srv.close()
                 await srv.wait_closed()
+
+    async def test_extended_16bit_and_64bit_lengths_and_empty_or_non_utf8_close(self) -> None:
+        async def handler_extended(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _accept_ws_handshake(reader, writer)
+                writer.write(_ws_server_frame(0x2, encode_sgw1({"v": 1, "op": "connected", "session": "s1"})))
+                # 16-bit extended length (200 bytes > 125) and 64-bit extended length (> 65535 bytes)
+                p16 = encode_sgw1({"v": 1, "op": "message", "id": "m16", "peer": "p", "channel": "ch"}, b"A" * 200)
+                p64 = encode_sgw1({"v": 1, "op": "message", "id": "m64", "peer": "p", "channel": "ch"}, b"B" * 70_000)
+                writer.write(_ws_server_frame(0x2, p16))
+                writer.write(_ws_server_frame(0x2, p64))
+                # Empty close frame -> code 1005
+                writer.write(_ws_server_frame(0x8, b""))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv = await asyncio.start_server(handler_extended, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        try:
+            client = await SGW1Client.connect(f"ws://127.0.0.1:{port}/", allow_insecure_ws=True)
+            try:
+                m16 = await client.recv_message(timeout=2.0)
+                m64 = await client.recv_message(timeout=2.0)
+                self.assertEqual(m16.payload, b"A" * 200)
+                self.assertEqual(m64.payload, b"B" * 70_000)
+                with self.assertRaises(GatewayClosedError) as closed_exc:
+                    await client.recv_message(timeout=2.0)
+                self.assertEqual(closed_exc.exception.code, 1005)
+            finally:
+                await client.close()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        async def handler_bad_utf8_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _accept_ws_handshake(reader, writer)
+                writer.write(_ws_server_frame(0x2, encode_sgw1({"v": 1, "op": "connected", "session": "s1"})))
+                writer.write(_ws_server_frame(0x8, struct.pack("!H", 1008) + b"\xff\xfe"))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv2 = await asyncio.start_server(handler_bad_utf8_close, "127.0.0.1", 0)
+        port2 = int(srv2.sockets[0].getsockname()[1])
+        try:
+            client2 = await SGW1Client.connect(f"ws://127.0.0.1:{port2}/", allow_insecure_ws=True)
+            try:
+                with self.assertRaises(GatewayClosedError) as closed2:
+                    await client2.recv_message(timeout=2.0)
+                self.assertEqual(closed2.exception.code, 1008)
+                self.assertIn("\ufffd", closed2.exception.reason)
+            finally:
+                await client2.close()
+        finally:
+            srv2.close()
+            await srv2.wait_closed()
 
     async def test_close_codes_propagate_to_inbox_and_pending_commands(self) -> None:
         async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -265,3 +337,71 @@ class WebSocketConformanceTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 srv.close()
                 await srv.wait_closed()
+
+    async def test_extended_16bit_and_64bit_lengths_and_empty_or_non_utf8_close(self) -> None:
+        async def handler_extended(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _accept_ws_handshake(reader, writer)
+                writer.write(_ws_server_frame(0x2, encode_sgw1({"v": 1, "op": "connected", "session": "s1"})))
+                # 16-bit extended length (200 bytes > 125) and 64-bit extended length (> 65535 bytes)
+                p16 = encode_sgw1({"v": 1, "op": "message", "id": "m16", "peer": "p", "channel": "ch"}, b"A" * 200)
+                p64 = encode_sgw1({"v": 1, "op": "message", "id": "m64", "peer": "p", "channel": "ch"}, b"B" * 70_000)
+                writer.write(_ws_server_frame(0x2, p16))
+                writer.write(_ws_server_frame(0x2, p64))
+                # Empty close frame -> code 1005
+                writer.write(_ws_server_frame(0x8, b""))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv = await asyncio.start_server(handler_extended, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        try:
+            client = await SGW1Client.connect(f"ws://127.0.0.1:{port}/", allow_insecure_ws=True)
+            try:
+                m16 = await client.recv_message(timeout=2.0)
+                m64 = await client.recv_message(timeout=2.0)
+                self.assertEqual(m16.payload, b"A" * 200)
+                self.assertEqual(m64.payload, b"B" * 70_000)
+                with self.assertRaises(GatewayClosedError) as closed_exc:
+                    await client.recv_message(timeout=2.0)
+                self.assertEqual(closed_exc.exception.code, 1005)
+            finally:
+                await client.close()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        async def handler_bad_utf8_close(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _accept_ws_handshake(reader, writer)
+                writer.write(_ws_server_frame(0x2, encode_sgw1({"v": 1, "op": "connected", "session": "s1"})))
+                writer.write(_ws_server_frame(0x8, struct.pack("!H", 1008) + b"\xff\xfe"))
+                await writer.drain()
+                await asyncio.sleep(0.05)
+            finally:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+        srv2 = await asyncio.start_server(handler_bad_utf8_close, "127.0.0.1", 0)
+        port2 = int(srv2.sockets[0].getsockname()[1])
+        try:
+            client2 = await SGW1Client.connect(f"ws://127.0.0.1:{port2}/", allow_insecure_ws=True)
+            try:
+                with self.assertRaises(GatewayClosedError) as closed2:
+                    await client2.recv_message(timeout=2.0)
+                self.assertEqual(closed2.exception.code, 1008)
+                self.assertIn("\ufffd", closed2.exception.reason)
+            finally:
+                await client2.close()
+        finally:
+            srv2.close()
+            await srv2.wait_closed()

@@ -29,11 +29,15 @@ from .protocol import (
     MUX_PING,
     MUX_PONG,
     MUX_RESET,
+    MUX_SETTINGS,
+    SessionSettings,
 )
+from .scheduler import DRRScheduler
 from .session import MuxSession
 from .stream import MuxStream
 
 __all__ = [
+    "DRRScheduler",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_HEARTBEAT_INTERVAL",
     "DEFAULT_HEARTBEAT_TIMEOUT",
@@ -52,9 +56,11 @@ __all__ = [
     "MUX_PING",
     "MUX_PONG",
     "MUX_RESET",
+    "MUX_SETTINGS",
     "MuxSession",
     "MuxStream",
     "ProtocolViolationError",
+    "SessionSettings",
     "SessionUnavailableError",
     "StreamLimitError",
     "StreamProtocolError",

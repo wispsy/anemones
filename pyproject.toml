@@ -10,6 +10,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "auth-crypto>=0.1.0",
     "serve-asgi>=1.0.0",
     "serve-gateway>=1.0.0",
 ]

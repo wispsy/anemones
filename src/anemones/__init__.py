@@ -7,6 +7,16 @@ from .audit import AuditCheckpoint, AuditEvent, AuditIntegrityError, AuditLog, A
 from .bridge import bridge_stream_with_tcp
 from .cli import main
 from .client import ForwardClient, ForwardListener, ForwardSpec, ForwardTunnel, open_forward_tunnel
+from .control import (
+    ControlEvent,
+    ControlEventBus,
+    ControlPlaneClient,
+    ControlPlaneError,
+    ControlPlaneServer,
+    ControlPlaneServerConfig,
+    ControlStore,
+    StoreAuditLog,
+)
 from .errors import (
     ExportDeniedError,
     ProtocolViolationError,
@@ -70,6 +80,13 @@ __all__ = [
     "BoundedQueue",
     "CarrierError",
     "CertBinding",
+    "ControlEvent",
+    "ControlEventBus",
+    "ControlPlaneClient",
+    "ControlPlaneError",
+    "ControlPlaneServer",
+    "ControlPlaneServerConfig",
+    "ControlStore",
     "DRRScheduler",
     "DeviceRecord",
     "DeviceRegistry",
@@ -106,6 +123,7 @@ __all__ = [
     "SessionGrant",
     "SessionSettings",
     "SessionUnavailableError",
+    "StoreAuditLog",
     "StreamLimitError",
     "StreamProtocolError",
     "StreamResetError",

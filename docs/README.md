@@ -83,6 +83,12 @@ anemones agent --gateway wss://127.0.0.1:8443/ --gateway-ca server.crt --registr
 anemones discover --gateway wss://127.0.0.1:8443/ --gateway-ca server.crt --token-file client-token.txt --session s1 --cert client.crt --key client.key --host-id host-a --host-cert host.crt --json
 ```
 
+Or run the authenticated control-plane HTTPS API (`serve-asgi`) so edge peers authenticate via device tokens without holding signing keys locally:
+
+```sh
+anemones control-server --state-dir ./state --cert server.crt --key server.key --admin-tokens-file admin-tokens.txt --device-tokens-file device-tokens.txt
+```
+
 ## Further Reading
 
 - [Architecture and Security Boundaries](architecture.md)

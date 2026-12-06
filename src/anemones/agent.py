@@ -10,6 +10,8 @@ import ssl
 import time
 
 from .bridge import bridge_stream_with_tcp
+from .control.events import ControlEventBus, watch_events_loop
+from .control.service import ControlPlaneClient
 from .errors import ProtocolViolationError, SessionUnavailableError, StreamResetError
 from .gateway_client import GatewayClientError, SGW1Client
 from .identity import AuthenticationError, HostPolicy, PeerIdentity, VersionedTLSContextProvider
@@ -41,6 +43,7 @@ class HostAgent:
         policy: HostPolicy | None = None,
         registry: DeviceRegistry | None = None,
         host_device_id: str | None = None,
+        control_client: ControlPlaneClient | None = None,
         tls_context_provider: VersionedTLSContextProvider | None = None,
         token_provider: Callable[[str], Awaitable[str] | str] | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
@@ -50,12 +53,16 @@ class HostAgent:
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if registry is not None and not host_device_id:
-            raise ValueError("host_device_id is required when registry is provided")
-        if registry is None and (policy is None or trusted_clients is None or (gateway_token is None and token_provider is None)):
-            raise ValueError("HostAgent requires either registry or (gateway_token/token_provider, trusted_clients, policy)")
-        if gateway_token is None and token_provider is None and (registry is None or host_device_id is None):
-            raise ValueError("host_device_id is required when minting gateway tokens from registry")
+        if (registry is not None or control_client is not None) and not host_device_id:
+            raise ValueError("host_device_id is required when registry or control_client is provided")
+        if registry is None and control_client is None and (
+            policy is None or trusted_clients is None or (gateway_token is None and token_provider is None)
+        ):
+            raise ValueError(
+                "HostAgent requires registry, control_client, or (gateway_token/token_provider, trusted_clients, policy)"
+            )
+        if gateway_token is None and token_provider is None and ((registry is None and control_client is None) or host_device_id is None):
+            raise ValueError("host_device_id is required when minting gateway tokens from registry/control_client")
         if host_ssl_context is None and tls_context_provider is None:
             raise ValueError("either host_ssl_context or tls_context_provider is required")
         self._gateway_url = gateway_url
@@ -66,6 +73,7 @@ class HostAgent:
         self._trusted_clients = dict(trusted_clients) if trusted_clients is not None else {}
         self._policy = policy
         self._registry = registry
+        self._control_client = control_client
         self._host_device_id = host_device_id
         self._gateway_ssl_context = gateway_ssl_context
         self._allow_insecure_ws = allow_insecure_ws
@@ -88,7 +96,10 @@ class HostAgent:
             return await res if inspect.isawaitable(res) else res
         if self._gateway_token is not None:
             return self._gateway_token
-        assert self._registry is not None and self._host_device_id is not None
+        assert self._host_device_id is not None
+        if self._control_client is not None:
+            return await self._control_client.issue_gateway_token(self._host_device_id, session_id)
+        assert self._registry is not None
         return self._registry.issue_gateway_token(self._host_device_id, session_id)
 
     def _resolve_ssl_context(self) -> ssl.SSLContext:
@@ -97,7 +108,12 @@ class HostAgent:
         assert self._host_ssl_context is not None
         return self._host_ssl_context
 
-    def _resolve_trusted_clients(self) -> dict[str, PeerIdentity]:
+    async def _resolve_trusted_clients(self) -> dict[str, PeerIdentity]:
+        if self._control_client is not None:
+            _, peers = await self._control_client.fetch_trusted_peers(role="client")
+            for did, peer in self._trusted_clients.items():
+                peers.setdefault(did, peer)
+            return peers
         if self._registry is not None:
             peers = self._registry.trusted_peers(role="client")
             for did, peer in self._trusted_clients.items():
@@ -155,8 +171,9 @@ class HostAgent:
         tls = TLSChannel(carrier, host_ssl_ctx, server_side=True)
         mux: MuxSession | None = None
         unsub_revocations: Callable[[], None] | None = None
+        event_watch_task: asyncio.Task[None] | None = None
         try:
-            trusted = self._resolve_trusted_clients()
+            trusted = await self._resolve_trusted_clients()
             try:
                 peer = await tls.handshake(
                     trusted,
@@ -193,10 +210,39 @@ class HostAgent:
 
             async def handle_open(stream: MuxStream, export_name: str) -> None:
                 grant_id: str | None = None
+                remote_lease = False
                 expiry_task: asyncio.Task[None] | None = None
                 tcp_writer: asyncio.StreamWriter | None = None
+                owner_tag = f"{self._host_device_id or 'host'}:{session_id}:{stream.stream_id}"
                 try:
-                    if self._registry is not None:
+                    if self._control_client is not None:
+                        auth = await self._control_client.authorize_access(
+                            peer.device_id,
+                            export_name,
+                            host_device_id=self._host_device_id,
+                            action="connect",
+                        )
+                        if auth is None:
+                            await stream.reject("forbidden")
+                            return
+                        resource, grant = auth
+                        acquired = await self._control_client.acquire_lease(
+                            grant.grant_id,
+                            grant.max_streams,
+                            owner_tag,
+                            expires_at=grant.expires_at,
+                        )
+                        if not acquired:
+                            await stream.reject("stream_limit")
+                            return
+                        grant_id = grant.grant_id
+                        remote_lease = True
+                        active_grants[stream.stream_id] = grant_id
+                        if grant.expires_at is not None:
+                            remaining = max(0.0, grant.expires_at - time.time())
+                            expiry_task = asyncio.create_task(_expire_stream_after(stream.stream_id, remaining))
+                        target = resource.to_export_target()
+                    elif self._registry is not None:
                         auth = self._registry.authorize_access(
                             peer.device_id,
                             export_name,
@@ -208,7 +254,11 @@ class HostAgent:
                             await stream.reject("forbidden")
                             return
                         resource, grant = auth
-                        if not self._registry.lease_tracker.acquire(grant.grant_id, grant.max_streams):
+                        if not self._registry.lease_tracker.acquire(
+                            grant.grant_id,
+                            grant.max_streams,
+                            expires_at=grant.expires_at,
+                        ):
                             await stream.reject("stream_limit")
                             return
                         grant_id = grant.grant_id
@@ -251,9 +301,15 @@ class HostAgent:
                     if expiry_task is not None and not expiry_task.done():
                         expiry_task.cancel()
                         await asyncio.gather(expiry_task, return_exceptions=True)
-                    if grant_id is not None and self._registry is not None:
+                    if grant_id is not None:
                         active_grants.pop(stream.stream_id, None)
-                        self._registry.lease_tracker.release(grant_id)
+                        if remote_lease and self._control_client is not None:
+                            try:
+                                await self._control_client.release_lease(grant_id, owner_tag)
+                            except Exception:
+                                pass
+                        elif self._registry is not None:
+                            self._registry.lease_tracker.release(grant_id)
                     if tcp_writer is not None and not tcp_writer.is_closing():
                         tcp_writer.close()
                         try:
@@ -262,7 +318,12 @@ class HostAgent:
                         except (OSError, TimeoutError):
                             pass
 
-            def handle_discover() -> tuple[ResourceDescriptor, ...]:
+            async def handle_discover() -> tuple[ResourceDescriptor, ...]:
+                if self._control_client is not None:
+                    return await self._control_client.discover_resources(
+                        peer.device_id,
+                        host_device_id=self._host_device_id,
+                    )
                 if self._registry is not None:
                     return self._registry.discover_resources(
                         peer.device_id,
@@ -280,7 +341,7 @@ class HostAgent:
                 heartbeat_timeout=self._heartbeat_timeout,
             )
 
-            if self._registry is not None:
+            if self._registry is not None or self._control_client is not None:
                 def _on_revocation(kind: str, target_id: str, reason: str) -> None:
                     if mux is None or mux.is_closed:
                         return
@@ -303,7 +364,28 @@ class HostAgent:
                             revocation_tasks.add(task)
                             task.add_done_callback(revocation_tasks.discard)
 
-                unsub_revocations = self._registry.subscribe_revocations(_on_revocation)
+                if self._registry is not None:
+                    unsub_revocations = self._registry.subscribe_revocations(_on_revocation)
+                    if self._registry.state_dir is not None:
+                        event_watch_task = asyncio.create_task(
+                            watch_events_loop(
+                                lambda _seq: self._registry.poll_events(),  # type: ignore[union-attr]
+                                self._registry.event_bus,
+                                poll_interval=0.05,
+                                stop_event=stop_event,
+                            )
+                        )
+                elif self._control_client is not None:
+                    remote_bus = ControlEventBus()
+                    unsub_revocations = remote_bus.subscribe(_on_revocation)
+                    event_watch_task = asyncio.create_task(
+                        watch_events_loop(
+                            lambda seq: self._control_client.fetch_events(since_seq=seq),  # type: ignore[union-attr]
+                            remote_bus,
+                            poll_interval=0.05,
+                            stop_event=stop_event,
+                        )
+                    )
 
             await mux.start(timeout=timeout)
             if _on_mux_ready is not None:
@@ -324,6 +406,9 @@ class HostAgent:
             if revocation_tasks:
                 await asyncio.gather(*list(revocation_tasks), return_exceptions=True)
         finally:
+            if event_watch_task is not None and not event_watch_task.done():
+                event_watch_task.cancel()
+                await asyncio.gather(event_watch_task, return_exceptions=True)
             if unsub_revocations is not None:
                 unsub_revocations()
             if mux is not None:

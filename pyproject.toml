@@ -1,6 +1,6 @@
 [project]
 name = "anemones"
-version = "0.3.0"
+version = "0.3.1"
 description = "First-party multi-mode remote access over serve-gateway."
 readme = "README.md"
 license = "MIT"

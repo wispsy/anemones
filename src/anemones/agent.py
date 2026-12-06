@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+import inspect
 import logging
 import ssl
+import time
 
 from .bridge import bridge_stream_with_tcp
 from .errors import ProtocolViolationError, SessionUnavailableError, StreamResetError
 from .gateway_client import GatewayClientError, SGW1Client
-from .identity import AuthenticationError, HostPolicy, PeerIdentity
+from .identity import AuthenticationError, HostPolicy, PeerIdentity, VersionedTLSContextProvider
 from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_HEARTBEAT_TIMEOUT,
@@ -34,11 +36,13 @@ class HostAgent:
         *,
         gateway_url: str,
         gateway_token: str | None = None,
-        host_ssl_context: ssl.SSLContext,
+        host_ssl_context: ssl.SSLContext | None = None,
         trusted_clients: Mapping[str, PeerIdentity] | None = None,
         policy: HostPolicy | None = None,
         registry: DeviceRegistry | None = None,
         host_device_id: str | None = None,
+        tls_context_provider: VersionedTLSContextProvider | None = None,
+        token_provider: Callable[[str], Awaitable[str] | str] | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
         allow_insecure_ws: bool = False,
         max_streams: int = DEFAULT_MAX_STREAMS,
@@ -46,13 +50,19 @@ class HostAgent:
         heartbeat_timeout: float = DEFAULT_HEARTBEAT_TIMEOUT,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if registry is None and (policy is None or trusted_clients is None or gateway_token is None):
-            raise ValueError("HostAgent requires either registry or (gateway_token, trusted_clients, policy)")
-        if gateway_token is None and (registry is None or host_device_id is None):
+        if registry is not None and not host_device_id:
+            raise ValueError("host_device_id is required when registry is provided")
+        if registry is None and (policy is None or trusted_clients is None or (gateway_token is None and token_provider is None)):
+            raise ValueError("HostAgent requires either registry or (gateway_token/token_provider, trusted_clients, policy)")
+        if gateway_token is None and token_provider is None and (registry is None or host_device_id is None):
             raise ValueError("host_device_id is required when minting gateway tokens from registry")
+        if host_ssl_context is None and tls_context_provider is None:
+            raise ValueError("either host_ssl_context or tls_context_provider is required")
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
         self._host_ssl_context = host_ssl_context
+        self._tls_context_provider = tls_context_provider
+        self._token_provider = token_provider
         self._trusted_clients = dict(trusted_clients) if trusted_clients is not None else {}
         self._policy = policy
         self._registry = registry
@@ -72,11 +82,20 @@ class HostAgent:
             except Exception:
                 logger.exception("on_error callback failed")
 
-    def _resolve_gateway_token(self, session_id: str) -> str:
+    async def _resolve_gateway_token(self, session_id: str) -> str:
+        if self._token_provider is not None:
+            res = self._token_provider(session_id)
+            return await res if inspect.isawaitable(res) else res
         if self._gateway_token is not None:
             return self._gateway_token
         assert self._registry is not None and self._host_device_id is not None
         return self._registry.issue_gateway_token(self._host_device_id, session_id)
+
+    def _resolve_ssl_context(self) -> ssl.SSLContext:
+        if self._tls_context_provider is not None:
+            return self._tls_context_provider.current_context()
+        assert self._host_ssl_context is not None
+        return self._host_ssl_context
 
     def _resolve_trusted_clients(self) -> dict[str, PeerIdentity]:
         if self._registry is not None:
@@ -119,7 +138,7 @@ class HostAgent:
         _on_mux_ready: asyncio.Event | None = None,
     ) -> None:
         """Connect, authenticate client mTLS, and serve multiplexed export streams until closed."""
-        token = self._resolve_gateway_token(session_id)
+        token = await self._resolve_gateway_token(session_id)
         client = await SGW1Client.connect(
             self._gateway_url,
             ssl_context=self._gateway_ssl_context,
@@ -132,7 +151,8 @@ class HostAgent:
             send_channel=f"anem.{session_id}.h2c",
             recv_channel=f"anem.{session_id}.c2h",
         )
-        tls = TLSChannel(carrier, self._host_ssl_context, server_side=True)
+        host_ssl_ctx = self._resolve_ssl_context()
+        tls = TLSChannel(carrier, host_ssl_ctx, server_side=True)
         mux: MuxSession | None = None
         unsub_revocations: Callable[[], None] | None = None
         try:
@@ -163,76 +183,78 @@ class HostAgent:
                 )
 
             active_grants: dict[int, str] = {}
-            grant_stream_counts: dict[str, int] = {}
             revocation_tasks: set[asyncio.Task[None]] = set()
             loop = asyncio.get_running_loop()
 
+            async def _expire_stream_after(stream_id: int, delay: float) -> None:
+                await asyncio.sleep(delay)
+                if mux is not None and not mux.is_closed:
+                    await mux.revoke_stream(stream_id, reason="grant_expired")
+
             async def handle_open(stream: MuxStream, export_name: str) -> None:
                 grant_id: str | None = None
-                if self._registry is not None:
-                    auth = self._registry.authorize_access(
-                        peer.device_id,
-                        export_name,
-                        host_device_id=self._host_device_id,
-                        action="connect",
-                        record_audit=True,
-                    )
-                    if auth is None:
-                        await stream.reject("forbidden")
-                        return
-                    resource, grant = auth
-                    if grant.max_streams is not None and grant_stream_counts.get(grant.grant_id, 0) >= grant.max_streams:
-                        await stream.reject("stream_limit")
-                        return
-                    grant_id = grant.grant_id
-                    active_grants[stream.stream_id] = grant_id
-                    grant_stream_counts[grant_id] = grant_stream_counts.get(grant_id, 0) + 1
-                    target = resource.to_export_target()
-                else:
-                    assert self._policy is not None
-                    resolved = self._policy.authorize_export(peer.device_id, export_name)
-                    if resolved is None:
-                        await stream.reject("forbidden")
-                        return
-                    target = resolved
-
+                expiry_task: asyncio.Task[None] | None = None
                 tcp_writer: asyncio.StreamWriter | None = None
-                stream.attach_task(asyncio.current_task())
                 try:
-                    async with asyncio.timeout(timeout):
-                        tcp_reader, tcp_writer = await asyncio.open_connection(target.host, target.port)
-                except (OSError, TimeoutError):
-                    if grant_id is not None:
-                        active_grants.pop(stream.stream_id, None)
-                        if grant_stream_counts.get(grant_id, 0) <= 1:
-                            grant_stream_counts.pop(grant_id, None)
-                        else:
-                            grant_stream_counts[grant_id] -= 1
-                    await stream.reject("connect_failed")
-                    return
-                finally:
-                    stream.attach_task(None)
+                    if self._registry is not None:
+                        auth = self._registry.authorize_access(
+                            peer.device_id,
+                            export_name,
+                            host_device_id=self._host_device_id,
+                            action="connect",
+                            record_audit=True,
+                        )
+                        if auth is None:
+                            await stream.reject("forbidden")
+                            return
+                        resource, grant = auth
+                        if not self._registry.lease_tracker.acquire(grant.grant_id, grant.max_streams):
+                            await stream.reject("stream_limit")
+                            return
+                        grant_id = grant.grant_id
+                        active_grants[stream.stream_id] = grant_id
+                        if grant.expires_at is not None:
+                            remaining = max(0.0, grant.expires_at - time.time())
+                            expiry_task = asyncio.create_task(_expire_stream_after(stream.stream_id, remaining))
+                        target = resource.to_export_target()
+                    else:
+                        assert self._policy is not None
+                        resolved = self._policy.authorize_export(peer.device_id, export_name)
+                        if resolved is None:
+                            await stream.reject("forbidden")
+                            return
+                        target = resolved
 
-                try:
-                    await stream.accept()
-                    await bridge_stream_with_tcp(stream, tcp_reader, tcp_writer)
-                except (
-                    OSError,
-                    EOFError,
-                    TimeoutError,
-                    StreamResetError,
-                    ProtocolViolationError,
-                    SessionUnavailableError,
-                ) as exc:
-                    logger.debug("Host stream %s ended: %s", export_name, type(exc).__name__)
+                    stream.attach_task(asyncio.current_task())
+                    try:
+                        async with asyncio.timeout(timeout):
+                            tcp_reader, tcp_writer = await asyncio.open_connection(target.host, target.port)
+                    except (OSError, TimeoutError):
+                        await stream.reject("connect_failed")
+                        return
+                    finally:
+                        stream.attach_task(None)
+
+                    try:
+                        await stream.accept()
+                        await bridge_stream_with_tcp(stream, tcp_reader, tcp_writer)
+                    except (
+                        OSError,
+                        EOFError,
+                        TimeoutError,
+                        StreamResetError,
+                        ProtocolViolationError,
+                        SessionUnavailableError,
+                    ) as exc:
+                        logger.debug("Host stream %s ended: %s", export_name, type(exc).__name__)
                 finally:
-                    if grant_id is not None:
+                    if expiry_task is not None and not expiry_task.done():
+                        expiry_task.cancel()
+                        await asyncio.gather(expiry_task, return_exceptions=True)
+                    if grant_id is not None and self._registry is not None:
                         active_grants.pop(stream.stream_id, None)
-                        if grant_stream_counts.get(grant_id, 0) <= 1:
-                            grant_stream_counts.pop(grant_id, None)
-                        else:
-                            grant_stream_counts[grant_id] -= 1
-                    if not tcp_writer.is_closing():
+                        self._registry.lease_tracker.release(grant_id)
+                    if tcp_writer is not None and not tcp_writer.is_closing():
                         tcp_writer.close()
                         try:
                             async with asyncio.timeout(1.0):

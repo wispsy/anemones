@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+import inspect
 import logging
 import ssl
 
@@ -17,7 +18,7 @@ from .errors import (
     StreamResetError,
 )
 from .gateway_client import GatewayClientError, GatewayClosedError, SGW1Client
-from .identity import PeerIdentity, validate_identifier
+from .identity import PeerIdentity, VersionedTLSContextProvider, validate_identifier
 from .protocol import (
     DEFAULT_HEARTBEAT_INTERVAL,
     DEFAULT_HEARTBEAT_TIMEOUT,
@@ -58,11 +59,13 @@ class ForwardClient:
         gateway_url: str,
         gateway_token: str | None = None,
         session_id: str,
-        client_ssl_context: ssl.SSLContext,
+        client_ssl_context: ssl.SSLContext | None = None,
         trusted_hosts: Mapping[str, PeerIdentity] | None = None,
         expected_host_id: str,
         registry: DeviceRegistry | None = None,
         client_device_id: str | None = None,
+        tls_context_provider: VersionedTLSContextProvider | None = None,
+        token_provider: Callable[[str], Awaitable[str] | str] | None = None,
         gateway_ssl_context: ssl.SSLContext | None = None,
         timeout: float = 10.0,
         allow_insecure_ws: bool = False,
@@ -74,14 +77,18 @@ class ForwardClient:
         max_backoff: float = 5.0,
         on_error: Callable[[BaseException], None] | None = None,
     ) -> None:
-        if registry is None and (gateway_token is None or trusted_hosts is None):
-            raise ValueError("ForwardClient requires either registry or (gateway_token, trusted_hosts)")
-        if gateway_token is None and (registry is None or client_device_id is None):
+        if registry is None and ((gateway_token is None and token_provider is None) or trusted_hosts is None):
+            raise ValueError("ForwardClient requires either registry or (gateway_token/token_provider, trusted_hosts)")
+        if gateway_token is None and token_provider is None and (registry is None or client_device_id is None):
             raise ValueError("client_device_id is required when minting gateway tokens from registry")
+        if client_ssl_context is None and tls_context_provider is None:
+            raise ValueError("either client_ssl_context or tls_context_provider is required")
         self._gateway_url = gateway_url
         self._gateway_token = gateway_token
         self._session_id = session_id
         self._client_ssl_context = client_ssl_context
+        self._tls_context_provider = tls_context_provider
+        self._token_provider = token_provider
         self._trusted_hosts = dict(trusted_hosts) if trusted_hosts is not None else {}
         self._expected_host_id = expected_host_id
         self._registry = registry
@@ -113,11 +120,13 @@ class ForwardClient:
                 logger.exception("on_error callback failed")
 
     async def _connect_once(self) -> MuxSession:
-        token = (
-            self._gateway_token
-            if self._gateway_token is not None
-            else self._registry.issue_gateway_token(self._client_device_id, self._session_id)  # type: ignore[union-attr, arg-type]
-        )
+        if self._token_provider is not None:
+            supplied = self._token_provider(self._session_id)
+            token = await supplied if inspect.isawaitable(supplied) else supplied
+        elif self._gateway_token is not None:
+            token = self._gateway_token
+        else:
+            token = self._registry.issue_gateway_token(self._client_device_id, self._session_id)  # type: ignore[union-attr, arg-type]
         trusted_hosts = (
             self._registry.trusted_peers(role="host")
             if self._registry is not None
@@ -139,7 +148,13 @@ class ForwardClient:
             send_channel=f"anem.{self._session_id}.c2h",
             recv_channel=f"anem.{self._session_id}.h2c",
         )
-        tls = TLSChannel(carrier, self._client_ssl_context, server_side=False)
+        client_ssl_ctx = (
+            self._tls_context_provider.current_context()
+            if self._tls_context_provider is not None
+            else self._client_ssl_context
+        )
+        assert client_ssl_ctx is not None
+        tls = TLSChannel(carrier, client_ssl_ctx, server_side=False)
         mux: MuxSession | None = None
         try:
             await tls.handshake(

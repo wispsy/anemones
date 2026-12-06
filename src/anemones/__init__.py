@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .agent import HostAgent
-from .audit import AuditEvent, AuditIntegrityError, AuditLog, AuditVerificationResult
+from .audit import AuditCheckpoint, AuditEvent, AuditIntegrityError, AuditLog, AuditVerificationResult
 from .bridge import bridge_stream_with_tcp
 from .cli import main
 from .client import ForwardClient, ForwardListener, ForwardSpec, ForwardTunnel, open_forward_tunnel
@@ -30,6 +30,7 @@ from .identity import (
     ExportTarget,
     HostPolicy,
     PeerIdentity,
+    VersionedTLSContextProvider,
     build_mtls_context,
     cert_fingerprint,
     load_cert_fingerprint,
@@ -37,7 +38,14 @@ from .identity import (
 )
 from .protocol import SessionSettings
 from .reconnect import RetryPolicy
-from .registry import DeviceRecord, DeviceRegistry, GatewayTokenClaims, RegisteredSession
+from .registry import (
+    DeviceRecord,
+    DeviceRegistry,
+    GatewayTokenClaims,
+    GatewayTokenVerifier,
+    GrantLeaseTracker,
+    RegisteredSession,
+)
 from .resources import (
     AccessGrant,
     Resource,
@@ -46,13 +54,14 @@ from .resources import (
     parse_resource_reference,
 )
 from .scheduler import DRRScheduler
-from .server import GatewayServer, GatewayServerConfig, SessionGrant, create_gateway_app
+from .server import GatewayPrincipal, GatewayServer, GatewayServerConfig, SessionGrant, create_gateway_app
 from .session import MuxSession
 from .stream import MuxStream
 from .tls_channel import CarrierError, PairedChannelCarrier, TLSChannel
 
 __all__ = [
     "AccessGrant",
+    "AuditCheckpoint",
     "AuditEvent",
     "AuditIntegrityError",
     "AuditLog",
@@ -73,10 +82,13 @@ __all__ = [
     "GatewayClientError",
     "GatewayClosedError",
     "GatewayCommandError",
+    "GatewayPrincipal",
     "GatewayProtocolError",
     "GatewayServer",
     "GatewayServerConfig",
     "GatewayTokenClaims",
+    "GatewayTokenVerifier",
+    "GrantLeaseTracker",
     "HostAgent",
     "HostPolicy",
     "MuxSession",
@@ -98,6 +110,7 @@ __all__ = [
     "StreamProtocolError",
     "StreamResetError",
     "TLSChannel",
+    "VersionedTLSContextProvider",
     "bridge_stream_with_tcp",
     "build_mtls_context",
     "cert_fingerprint",

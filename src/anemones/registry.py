@@ -11,7 +11,7 @@ import stat
 import time
 from typing import Any
 
-from auth_crypto import AuthCryptoError, Keyring, decode_jwt, encode_jwt, random_bytes, random_token
+from auth_crypto import AuthCryptoError, Keyring, decode_jwt, encode_jwt, peek_jwt_header, random_bytes, random_token
 
 from .audit import AuditEvent, AuditLog, AuditVerificationResult
 from .identity import CertBinding, ExportTarget, HostPolicy, PeerIdentity, pem_cert_fingerprint, validate_identifier
@@ -217,6 +217,82 @@ class GatewayTokenClaims:
     key_id: str
 
 
+class GatewayTokenVerifier:
+    """Edge-safe JWT verifier holding only derived 'jwt' verification keys, never master signing keys."""
+
+    def __init__(
+        self,
+        *,
+        jwt_keys: Mapping[str, bytes],
+        revoked_check: Callable[[str, str, str], bool] | None = None,
+    ) -> None:
+        self._jwt_keys = dict(jwt_keys)
+        self._revoked_check = revoked_check
+
+    def verify(self, token: str, *, session_id: str | None = None) -> GatewayTokenClaims | None:
+        """Verify JWT signature/claims without access to master, enrollment, or audit keys."""
+        try:
+            header = peek_jwt_header(token)
+        except AuthCryptoError:
+            return None
+        kid = str(header.get("kid", ""))
+        key = self._jwt_keys.get(kid)
+        if key is None:
+            return None
+        try:
+            claims = decode_jwt(
+                token,
+                key,
+                issuer=JWT_ISSUER,
+                audience=GATEWAY_JWT_AUDIENCE,
+                require=("exp", "sub", "sid", "jti", "iat"),
+                leeway=5,
+            )
+        except AuthCryptoError:
+            return None
+        device_id = str(claims["sub"])
+        tok_sid = str(claims["sid"])
+        jti = str(claims["jti"])
+        if session_id is not None and tok_sid != session_id:
+            return None
+        if self._revoked_check is not None and self._revoked_check(device_id, tok_sid, jti):
+            return None
+        return GatewayTokenClaims(
+            device_id=device_id,
+            session_id=tok_sid,
+            jti=jti,
+            issued_at=int(claims["iat"]),
+            expires_at=int(claims["exp"]),
+            key_id=kid,
+        )
+
+
+class GrantLeaseTracker:
+    """Cross-session active stream concurrency accounting per AccessGrant."""
+
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+
+    def active_count(self, grant_id: str) -> int:
+        return self._counts.get(grant_id, 0)
+
+    def acquire(self, grant_id: str, max_streams: int | None) -> bool:
+        """Reserve one concurrent stream slot under grant_id across all sessions."""
+        current = self._counts.get(grant_id, 0)
+        if max_streams is not None and current >= max_streams:
+            return False
+        self._counts[grant_id] = current + 1
+        return True
+
+    def release(self, grant_id: str) -> None:
+        """Release one stream slot under grant_id."""
+        current = self._counts.get(grant_id, 0)
+        if current <= 1:
+            self._counts.pop(grant_id, None)
+        else:
+            self._counts[grant_id] = current - 1
+
+
 def _keyring_to_dict(keyring: Keyring) -> dict[str, Any]:
     return {
         "active_id": keyring.active_id,
@@ -256,11 +332,15 @@ class DeviceRegistry:
 
         self._devices: dict[str, DeviceRecord] = {}
         self._resources: dict[str, Resource] = {}
+        self._resource_history: dict[str, list[Resource]] = {}
         self._grants: dict[str, AccessGrant] = {}
         self._sessions: dict[str, RegisteredSession] = {}
         self._pending_enroll_jtis: dict[str, dict[str, Any]] = {}
         self._consumed_enroll_jtis: dict[str, float] = {}
+        self._revoked_token_jtis: dict[str, str] = {}
         self._revocation_callbacks: list[RevocationCallback] = []
+        self._lease_tracker = GrantLeaseTracker()
+        self._trust_version = 1
 
         if self._state_dir is not None:
             self._load_state()
@@ -293,6 +373,14 @@ class DeviceRegistry:
     def audit_log(self) -> AuditLog:
         return self._audit
 
+    @property
+    def trust_version(self) -> int:
+        return self._trust_version
+
+    @property
+    def lease_tracker(self) -> GrantLeaseTracker:
+        return self._lease_tracker
+
     def _load_state(self) -> None:
         assert self._state_dir is not None
         reg_path = self._state_dir / "registry.json"
@@ -309,6 +397,13 @@ class DeviceRegistry:
         self._resources = {
             rid: Resource.from_dict(rec) for rid, rec in dict(raw.get("resources", {})).items()
         }
+        raw_hist = raw.get("resource_history", {})
+        self._resource_history = {
+            rid: [Resource.from_dict(item) for item in list(items)]
+            for rid, items in dict(raw_hist).items()
+        }
+        for rid, res in self._resources.items():
+            self._resource_history.setdefault(rid, [res])
         self._grants = {
             gid: AccessGrant.from_dict(rec) for gid, rec in dict(raw.get("grants", {})).items()
         }
@@ -321,6 +416,9 @@ class DeviceRegistry:
         self._consumed_enroll_jtis = {
             str(k): float(v) for k, v in dict(raw.get("consumed_enroll_jtis", {})).items()
         }
+        self._revoked_token_jtis = {
+            str(k): str(v) for k, v in dict(raw.get("revoked_token_jtis", {})).items()
+        }
 
     def _save_state(self) -> None:
         if self._state_dir is None:
@@ -329,10 +427,15 @@ class DeviceRegistry:
             "version": 1,
             "devices": {did: dev.to_dict() for did, dev in sorted(self._devices.items())},
             "resources": {rid: res.to_dict() for rid, res in sorted(self._resources.items())},
+            "resource_history": {
+                rid: [rev.to_dict() for rev in revs]
+                for rid, revs in sorted(self._resource_history.items())
+            },
             "grants": {gid: g.to_dict() for gid, g in sorted(self._grants.items())},
             "sessions": {sid: s.to_dict() for sid, s in sorted(self._sessions.items())},
             "pending_enroll_jtis": self._pending_enroll_jtis,
             "consumed_enroll_jtis": self._consumed_enroll_jtis,
+            "revoked_token_jtis": self._revoked_token_jtis,
         }
         _atomic_write_private_json(self._state_dir / "registry.json", payload)
 
@@ -459,8 +562,10 @@ class DeviceRegistry:
         if device_id in self._devices:
             raise PermissionError(f"device {device_id} already exists")
 
+        fp = pem_cert_fingerprint(cert_pem)
+        self._ensure_unique_fingerprint(fp, owner_device_id=device_id)
         binding = CertBinding(
-            cert_sha256=pem_cert_fingerprint(cert_pem),
+            cert_sha256=fp,
             cert_pem=cert_pem,
             activated_at=check_now,
         )
@@ -477,6 +582,7 @@ class DeviceRegistry:
         self._consumed_enroll_jtis[jti] = float(pending_info.get("expires_at", check_now))
         self._prune_expired_jtis(check_now)
         self._devices[device_id] = record
+        self._trust_version += 1
         self._save_state()
         self._audit.append(
             actor=actor or device_id,
@@ -485,6 +591,16 @@ class DeviceRegistry:
             details={"cert_sha256": binding.cert_sha256, "role": role, "jti": jti},
         )
         return record
+
+    def _ensure_unique_fingerprint(self, fp: str, *, owner_device_id: str, now: float | None = None) -> None:
+        for existing in self._devices.values():
+            if existing.device_id == owner_device_id or existing.is_revoked:
+                continue
+            if existing.active_binding.cert_sha256 == fp:
+                raise ValueError(f"certificate fingerprint already owned by device {existing.device_id}")
+            if existing.previous_binding is not None and existing.previous_binding.is_valid(now=now):
+                if existing.previous_binding.cert_sha256 == fp:
+                    raise ValueError(f"certificate fingerprint in grace window for device {existing.device_id}")
 
     def _prune_expired_jtis(self, now: float) -> None:
         expired = [j for j, exp in self._consumed_enroll_jtis.items() if exp < now - 3600]
@@ -505,8 +621,10 @@ class DeviceRegistry:
         ts = time.time() if now is None else now
         if device_id in self._devices:
             raise ValueError(f"device {device_id} already registered")
+        fp = pem_cert_fingerprint(cert_pem)
+        self._ensure_unique_fingerprint(fp, owner_device_id=device_id, now=ts)
         binding = CertBinding(
-            cert_sha256=pem_cert_fingerprint(cert_pem),
+            cert_sha256=fp,
             cert_pem=cert_pem,
             activated_at=ts,
         )
@@ -520,6 +638,7 @@ class DeviceRegistry:
             metadata=metadata or {},
         )
         self._devices[device_id] = record
+        self._trust_version += 1
         self._save_state()
         self._audit.append(
             actor=actor,
@@ -542,6 +661,7 @@ class DeviceRegistry:
         dev = self._require_active_device(device_id)
         ts = time.time() if now is None else now
         new_fp = pem_cert_fingerprint(new_cert_pem)
+        self._ensure_unique_fingerprint(new_fp, owner_device_id=device_id, now=ts)
         if grace_seconds < 0:
             raise ValueError("grace_seconds must be >= 0")
 
@@ -565,6 +685,7 @@ class DeviceRegistry:
             metadata=dev.metadata,
         )
         self._devices[device_id] = updated
+        self._trust_version += 1
         self._save_state()
         self._audit.append(
             actor=actor,
@@ -593,6 +714,7 @@ class DeviceRegistry:
             metadata=dev.metadata,
         )
         self._devices[device_id] = updated
+        self._trust_version += 1
         self._save_state()
         self._audit.append(
             actor=actor,
@@ -630,6 +752,7 @@ class DeviceRegistry:
             metadata=dev.metadata,
         )
         self._devices[device_id] = updated
+        self._trust_version += 1
         for jti in [k for k, info in self._pending_enroll_jtis.items() if info.get("device_id") == device_id]:
             self._pending_enroll_jtis.pop(jti, None)
         self._save_state()
@@ -709,6 +832,7 @@ class DeviceRegistry:
             if existing.revoked_at is None and existing.owner_device_id == owner_device_id and existing.name == name:
                 raise ValueError(f"device {owner_device_id} already exports resource named {name!r}")
         self._resources[key] = res
+        self._resource_history[key] = [res]
         self._save_state()
         self._audit.append(
             actor=actor,
@@ -773,6 +897,7 @@ class DeviceRegistry:
             metadata=current.metadata,
         )
         self._resources[current.reference.uri] = updated
+        self._resource_history.setdefault(current.reference.uri, [current]).append(updated)
         self._save_state()
         self._audit.append(
             actor=actor,
@@ -787,10 +912,21 @@ class DeviceRegistry:
         )
         return updated
 
-    def resolve_resource(self, ref_or_id: str | ResourceReference) -> Resource | None:
-        """Resolve a ResourceReference (optionally revision-pinned) to an active Resource."""
+    def resolve_resource(
+        self,
+        ref_or_id: str | ResourceReference,
+        *,
+        include_history: bool = False,
+    ) -> Resource | None:
+        """Resolve a ResourceReference (head by default, or exact historical revision if requested)."""
         ref = parse_resource_reference(ref_or_id)
-        res = self._resources.get(ref.unpinned.uri)
+        key = ref.unpinned.uri
+        if include_history and ref.revision_digest is not None:
+            for rev in self._resource_history.get(key, ()):
+                if rev.revision_digest == ref.revision_digest:
+                    return rev
+            return None
+        res = self._resources.get(key)
         if res is None or res.revoked_at is not None:
             return None
         if ref.revision_digest is not None and ref.revision_digest != res.revision_digest:
@@ -798,6 +934,11 @@ class DeviceRegistry:
         if self.is_device_revoked(res.owner_device_id):
             return None
         return res
+
+    def list_resource_history(self, ref_or_id: str | ResourceReference) -> tuple[Resource, ...]:
+        """Return all immutable historical revisions for a ResourceReference in creation order."""
+        ref = parse_resource_reference(ref_or_id)
+        return tuple(self._resource_history.get(ref.unpinned.uri, ()))
 
     def list_resources(self, *, owner_device_id: str | None = None, include_revoked: bool = False) -> tuple[Resource, ...]:
         return tuple(
@@ -1077,6 +1218,9 @@ class DeviceRegistry:
         self._notify_revocation("session", session_id, reason)
         return updated
 
+    def get_session(self, session_id: str) -> RegisteredSession | None:
+        return self._sessions.get(session_id)
+
     def active_sessions(self, *, now: float | None = None) -> dict[str, SessionGrant]:
         """Return currently active non-revoked SessionGrants whose client and host are both active."""
         check_now = time.time() if now is None else now
@@ -1131,6 +1275,34 @@ class DeviceRegistry:
         )
         return token
 
+    def revoke_credential(self, jti: str, *, reason: str = "revoked", actor: str = "admin") -> None:
+        """Revoke a specific gateway admission JWT by its jti claim."""
+        if jti in self._revoked_token_jtis:
+            return
+        self._revoked_token_jtis[jti] = reason
+        self._save_state()
+        self._audit.append(actor=actor, action="credential.revoked", target=jti, details={"reason": reason})
+        self._notify_revocation("credential", jti, reason)
+
+    def is_credential_revoked(self, jti: str) -> bool:
+        return jti in self._revoked_token_jtis
+
+    def export_jwt_verifier(self) -> GatewayTokenVerifier:
+        """Export an edge-safe JWT verifier containing derived 'jwt' subkeys only."""
+        derived = {kid: self._keyring.derive("jwt", kid=kid) for kid in self._keyring.keys}
+
+        def _is_revoked(device_id: str, session_id: str, jti: str) -> bool:
+            if self.is_device_revoked(device_id) or self.is_credential_revoked(jti):
+                return True
+            sess = self._sessions.get(session_id)
+            if sess is not None and (
+                not sess.is_active() or device_id not in (sess.grant.client_peer, sess.grant.host_peer)
+            ):
+                return True
+            return False
+
+        return GatewayTokenVerifier(jwt_keys=derived, revoked_check=_is_revoked)
+
     def verify_gateway_token(
         self,
         token: str,
@@ -1138,9 +1310,7 @@ class DeviceRegistry:
         session_id: str | None = None,
         now: float | None = None,
     ) -> GatewayTokenClaims | None:
-        """Verify a gateway admission JWT and check live device/session revocation."""
-        from auth_crypto import peek_jwt_header
-
+        """Verify a gateway admission JWT and check live device/session/credential revocation."""
         try:
             header = peek_jwt_header(token)
             claims = decode_jwt(
@@ -1156,9 +1326,10 @@ class DeviceRegistry:
 
         device_id = str(claims["sub"])
         tok_sid = str(claims["sid"])
+        jti = str(claims["jti"])
         if session_id is not None and tok_sid != session_id:
             return None
-        if self.is_device_revoked(device_id):
+        if self.is_device_revoked(device_id) or self.is_credential_revoked(jti):
             return None
         sess = self._sessions.get(tok_sid)
         if sess is not None:
@@ -1169,7 +1340,7 @@ class DeviceRegistry:
         return GatewayTokenClaims(
             device_id=device_id,
             session_id=tok_sid,
-            jti=str(claims["jti"]),
+            jti=jti,
             issued_at=int(claims["iat"]),
             expires_at=int(claims["exp"]),
             key_id=str(header.get("kid", "")),

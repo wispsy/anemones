@@ -7,3 +7,6 @@ with the same registry dependencies as the earlier verification lock.
 
 GitHub and GitLab checks are manual. PyPI publishing is a separate opt-in
 on a protected, matching release tag.
+
+The checked-in Peaches lint baseline records existing findings without
+changing networking code or its tests; new findings fail verification.

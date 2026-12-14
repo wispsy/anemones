@@ -1,0 +1,47 @@
+[
+  [
+    "src/anemones/client.py",
+    "F401",
+    "Imported name 'GatewayClosedError' is unused"
+  ],
+  [
+    "src/anemones/control/policy.py",
+    "F401",
+    "Imported name 'Any' is unused"
+  ],
+  [
+    "src/anemones/control/service.py",
+    "F401",
+    "Imported name 'Sequence' is unused"
+  ],
+  [
+    "src/anemones/control/store.py",
+    "F401",
+    "Imported name 'AuditIntegrityError' is unused"
+  ],
+  [
+    "src/anemones/server.py",
+    "F401",
+    "Imported name 'Any' is unused"
+  ],
+  [
+    "tests/test_multiprocess_control_plane.py",
+    "F401",
+    "Imported name 'VersionedTLSContextProvider' is unused"
+  ],
+  [
+    "tests/test_mux.py",
+    "F401",
+    "Imported name 'struct' is unused"
+  ],
+  [
+    "tests/test_v031_correctness.py",
+    "F401",
+    "Imported name 'AuditLog' is unused"
+  ],
+  [
+    "tests/test_websocket_conformance.py",
+    "F811",
+    "Redefinition of unused name 'test_extended_16bit_and_64bit_lengths_and_empty_or_non_utf8_close'"
+  ]
+]

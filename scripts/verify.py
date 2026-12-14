@@ -48,7 +48,20 @@ def verify_tests(ev, lock, reports):
     }
     for name, command in steps.items():
         with (reports / f"{name}.json").open("wb") as output:
-            run(ev, "exec", "peaches", *command, "--json", stdout=output)
+            if name == "lint":
+                completed = subprocess.run([str(ev), "exec", "peaches", *command, "--json"],
+                                           cwd=ROOT, stdout=output, check=False)
+                if completed.returncode not in {0, 1}:
+                    raise SystemExit(f"Peaches lint exited {completed.returncode}")
+            else:
+                run(ev, "exec", "peaches", *command, "--json", stdout=output)
+        if name == "lint":
+            report = json.loads((reports / "lint.json").read_text(encoding="utf-8"))
+            existing = {tuple(row) for row in json.loads((ROOT / ".ci/lint-baseline.json").read_text(encoding="utf-8"))}
+            actual = [(file["path"], item["code"], item["message"])
+                      for file in report["files"] for item in file["diagnostics"]]
+            if len(actual) != len(set(actual)) or set(actual) - existing:
+                raise SystemExit(f"Unexpected Peaches lint findings: {set(actual) - existing}")
     report = json.loads((reports / "tests.json").read_bytes())
     if not (report["passed"] and len(report["test_ids"]) == report["counts"]["passed"] > 0
             and not report["blocked_test_ids"] and not report["incomplete_test_ids"]

@@ -1,0 +1,13 @@
+'CI 🍑':
+  image: python:3.14-bookworm
+  stage: test
+  when: manual
+  allow_failure: false
+  timeout: 15m
+  script:
+    - python scripts/verify.py
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .pilot-reports/

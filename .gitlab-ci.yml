@@ -1,0 +1,8 @@
+# Verification only. A user must explicitly start a branch pipeline.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH'
+    - when: never
+
+include:
+  - local: .gitlab/ci.yaml

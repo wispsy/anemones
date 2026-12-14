@@ -2,7 +2,8 @@
 name = "anemones"
 version = "0.3.2"
 description = "First-party multi-mode remote access over serve-gateway."
-readme = "README.md"
+readme = "README-pypi.md"
+keywords = ["remote-access", "self-hosted", "mutual-tls", "tcp-forwarding", "multiplexing", "control-plane"]
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
@@ -19,13 +20,19 @@ dependencies = [
 anemones = "anemones:main"
 
 [build-system]
-requires = ["uv_build>=0.13.9,<0.14.0"]
-build-backend = "uv_build"
+requires = ["evok-build==0.1.1"]
+build-backend = "evok_build.backend"
 
 [project.urls]
 Repository = "https://github.com/wispsy/anemones"
 Issues = "https://github.com/wispsy/anemones/issues"
 Documentation = "https://github.com/wispsy/anemones/tree/main/docs"
 
-[tool.uv.build-backend]
-source-include = ["tests/**", "docs/**", "scripts/**"]
+[tool.evok-build]
+source-include = ["tests/**", "docs/**", "scripts/**", "README.md", ".ci/runtime.txt"]
+
+[tool.evok.workspace]
+members = []
+
+[dependency-groups]
+native = ["peaches==0.7.0", "auth-crypto==0.1.0", "serve-asgi==1.0.0", "serve-gateway==1.0.0"]

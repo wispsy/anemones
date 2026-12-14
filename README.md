@@ -1,34 +1,42 @@
-# anemones
-
-[![CI](https://github.com/wispsy/anemones/actions/workflows/ci.yaml/badge.svg)](https://github.com/wispsy/anemones/actions/workflows/ci.yaml)
-[![PyPI](https://img.shields.io/pypi/v/anemones.svg)](https://pypi.org/project/anemones/)
-[![Python 3.14+](https://img.shields.io/badge/python-3.14%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Zero Third-Party Deps](https://img.shields.io/badge/third--party%20deps-none-brightgreen.svg)](pyproject.toml)
+<table>
+  <tr>
+    <td valign="middle">
+      <img src="docs/assets/anemones-avatar.png" width="75" alt="anemones mark" />
+    </td>
+    <td valign="middle">
+      <h1>anemones</h1>
+      <a href="docs/native-toolchain.md"><img src="https://img.shields.io/badge/CI%20%F0%9F%8D%91-manual-lightgrey" alt="CI 🍑: manual" /></a>
+      <a href="https://pypi.org/project/anemones/"><img src="https://img.shields.io/pypi/v/anemones" alt="PyPI version" /></a>
+      <a href="#quickstart"><img src="https://img.shields.io/badge/Python-3.14%2B-blue" alt="Python 3.14+" /></a>
+    </td>
+  </tr>
+</table>
 
 First-party, self-hosted, peer-authenticated remote access and resource connectivity for Python, built on [serve-gateway](https://github.com/wispsy/serve-gateway), [serve-asgi](https://github.com/wispsy/serve-asgi), and [auth-crypto](https://github.com/wispsy/auth-crypto).
 
 Requires Python >=3.14. Runtime dependencies are strictly first-party Wispsy packages (`serve-gateway`, `serve-asgi`, `auth-crypto`) and Python's standard library / platform TLS (`ssl.SSLObject` + `MemoryBIO`), with **zero third-party runtime dependencies**.
+
+## Quickstart
+
+```sh
+python -m pip install anemones
+anemones --help
+```
+
+Or in a compatible [evok](https://github.com/wispsy/evok) project:
+
+```sh
+ev add anemones
+ev install
+```
+
+For local development, see [verification](docs/native-toolchain.md).
 
 ## Current Release (v0.3.2)
 
 - **Distributed Control Plane & Transactional SQLite WAL** (`anemones.control.ControlStore`, `DeviceRegistry`, `ControlEventBus`): modular `anemones.control/` architecture (`store`, `devices`, `credentials`, `resources`, `policy`, `events`, `audit`, `service`) with compatibility facades (`anemones.registry`, `anemones.resources`, `anemones.audit`). State mutations, `audit_events`, cross-process `grant_leases`, and monotonic `control_events` commit atomically inside `sqlite3` `BEGIN IMMEDIATE` WAL transactions.
 - **Authenticated Control-Plane Service & Live Cross-Process Sync** (`ControlPlaneServer`, `ControlPlaneClient`, `anemones control-server`): HTTPS ASGI control-plane API separating admin/keyring authority from edge `GatewayServer`, `HostAgent`, and `ForwardClient` processes via scoped device tokens, remote `/v1/events` polling, `/v1/leases/*`, and derived-key `GatewayTokenVerifier`s.
 - **Multi-Process Qualification & Hardened Data Plane**: qualified across independent gateway, host-agent, CLI, and concurrent-writer OS processes covering live cross-process revocation, certificate rotation within grace windows, SQLite rollback recovery, `anemref://` lineage, `MUX_DISCOVER`, DRR fair egress, and mTLS 1.3 over `SGW1`.
-
-## Install & Development
-
-```sh
-python -m pip install anemones==0.3.2
-```
-
-For source development:
-
-```sh
-uv sync --locked
-uv run --locked anemones --help
-uv run --locked python -W error -m unittest discover -s tests -v
-```
 
 ## Roadmap
 

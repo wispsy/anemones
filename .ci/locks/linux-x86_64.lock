@@ -1,0 +1,86 @@
+{
+  "editables": [
+    {
+      "name": "anemones",
+      "path": ".",
+      "sha256": "409b8ab869971195bca65a46b6d593fd8f6bf6b1df67fffcca58162516631b1d"
+    }
+  ],
+  "index": "https://pypi.org/simple/",
+  "project": {
+    "dependencies": [
+      "peaches==0.7.0",
+      "auth-crypto==0.1.0",
+      "serve-asgi==1.0.0",
+      "serve-gateway==1.0.0",
+      "auth-crypto>=0.1.0",
+      "serve-asgi>=1.0.0",
+      "serve-gateway>=1.0.0"
+    ],
+    "groups": [
+      "native"
+    ],
+    "requires-python": ">=3.14"
+  },
+  "target": {
+    "markers": [],
+    "python": [
+      [
+        ">=3.11",
+        true
+      ],
+      [
+        ">=3.12",
+        true
+      ],
+      [
+        ">=3.14",
+        true
+      ]
+    ],
+    "target": {
+      "architecture": "x86_64",
+      "debug": false,
+      "free_threaded": false,
+      "implementation": "cpython",
+      "platform": "linux",
+      "platform_build": null,
+      "platform_release": null,
+      "platform_version": "2.17",
+      "python": "3.14"
+    }
+  },
+  "version": 3,
+  "wheels": [
+    {
+      "filename": "auth_crypto-0.1.0-py3-none-any.whl",
+      "metadata_sha256": "d4bb6dbb5983f033b1368c493b80476f329de86e53076145f8e3e21c6adef96e",
+      "sha256": "b13745976c9e295c75734bb5423e0a7686eb4fd775262942e667bb40aa2b1788",
+      "url": "https://files.pythonhosted.org/packages/56/32/a584de2b85a922a93ef4cdef6d8025967efea39910926ab9b5213bb71883/auth_crypto-0.1.0-py3-none-any.whl"
+    },
+    {
+      "filename": "parse_py3-0.1.0-py3-none-any.whl",
+      "metadata_sha256": "530c7155ff947cdc1ac73dcaf5bbd84ad2905e68f56f9df795193ff9c6f83998",
+      "sha256": "d5946ff37190b7cafbd4c38afeb86b16d2aaee122a4423c6a4fa4b1c9866bcd3",
+      "url": "https://files.pythonhosted.org/packages/62/67/848010fecd908c0db65acdd42d84257acf23c9dfd5ba75d425fec24cb9b5/parse_py3-0.1.0-py3-none-any.whl"
+    },
+    {
+      "filename": "peaches-0.7.0-py3-none-any.whl",
+      "metadata_sha256": "242d41078a1b145dd7a3882b00545ffd21f8c68c7717201753f72fe2f076efd9",
+      "sha256": "076525a15a7f302ae7b0e9bb511b57db07ea5260e933fe46f4794377b88e06f5",
+      "url": "https://files.pythonhosted.org/packages/8e/55/bbb58e15895249b42f6adb9c3c2893a54b81652d68372d1b3c09874254f8/peaches-0.7.0-py3-none-any.whl"
+    },
+    {
+      "filename": "serve_asgi-1.0.0-py3-none-any.whl",
+      "metadata_sha256": "6b6ba9ca9994c43499be67e94f4d3a0cd2b3b034e87ac56ccda75bc2b983b1e2",
+      "sha256": "e91862a8951a9bc51cb5040b8692b56665a49572dbd5af8bde00da603de54db5",
+      "url": "https://files.pythonhosted.org/packages/a3/7a/615816377a6314d8550f2915235fac7a637c78b17d11078a5996459d0cea/serve_asgi-1.0.0-py3-none-any.whl"
+    },
+    {
+      "filename": "serve_gateway-1.0.0-py3-none-any.whl",
+      "metadata_sha256": "e03ea75e4ca65581ee8e2294c50f5b5d8849eea4b63fe11a1b5cf43ed4312673",
+      "sha256": "bedd4c709d5a239e812b8469ec231018918bed89e1bdb148668bb184d7e38f39",
+      "url": "https://files.pythonhosted.org/packages/88/62/800a2b6f302b36c574a63f3b76e90964f15db82bbf7222981b82c0716126/serve_gateway-1.0.0-py3-none-any.whl"
+    }
+  ]
+}

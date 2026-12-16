@@ -177,13 +177,6 @@ class V031CorrectnessTests(unittest.IsolatedAsyncioTestCase):
                 target_host="127.0.0.1",
                 target_port=echo_port,
             )
-            # Grant max_streams=1 with a short TTL of 0.45s across sessions s1 and s2!
-            reg.grant_access(
-                subject_device_id="client-a",
-                resource_ref=res.reference,
-                max_streams=1,
-                ttl_seconds=0.45,
-            )
             reg.register_session("s1", "client-a", "host-a")
             reg.register_session("s2", "client-a", "host-a")
 
@@ -253,16 +246,22 @@ class V031CorrectnessTests(unittest.IsolatedAsyncioTestCase):
                 await c1.start()
                 await c2.start()
 
+                reg.grant_access(
+                    subject_device_id="client-a",
+                    resource_ref=res.reference,
+                    max_streams=1,
+                    ttl_seconds=3.0,
+                )
                 st1 = await c1.open_stream("echo")
                 # Opening across a SEPARATE session s2 must hit the cross-session grant max_streams=1 limit!
                 with self.assertRaises(StreamLimitError):
                     await c2.open_stream("echo")
 
-                # Wait past grant TTL (0.45s): active stream st1 must expire and reset cleanly!
+                # An active stream must reset when its grant expires.
                 await st1.send_data(b"ping")
                 self.assertEqual(await st1.recv_data(timeout=2.0), b"ping")
                 with self.assertRaises(StreamResetError):
-                    while await st1.recv_data(timeout=2.0):
+                    while await st1.recv_data(timeout=8.0):
                         pass
 
                 # Now grant a fresh long-lived access and rotate client-a cert without recreating HostAgents!

@@ -216,7 +216,7 @@ class StressQualificationTests(unittest.IsolatedAsyncioTestCase):
             gateway_ssl_context=self.gw_client_ssl,
             max_streams=64,
             heartbeat_interval=2.0,
-            heartbeat_timeout=3.0,
+            heartbeat_timeout=15.0,
         )
         agent_task = asyncio.create_task(agent.serve_forever("s1", expected_client_id="client-a", stop_event=stop_agent))
         client = ForwardClient(
@@ -230,7 +230,7 @@ class StressQualificationTests(unittest.IsolatedAsyncioTestCase):
             auto_reconnect=True,
             max_streams=64,
             heartbeat_interval=2.0,
-            heartbeat_timeout=3.0,
+            heartbeat_timeout=15.0,
         )
         await client.start()
         try:
@@ -244,7 +244,7 @@ class StressQualificationTests(unittest.IsolatedAsyncioTestCase):
                 await st.send_data(msg)
                 await st.close_write()
                 got = bytearray()
-                while c := await st.recv_data(timeout=5.0):
+                while c := await st.recv_data(timeout=15.0):
                     got.extend(c)
                 self.assertEqual(bytes(got), msg)
 

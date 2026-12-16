@@ -1,4 +1,5 @@
 import asyncio
+from io import StringIO
 import os
 from pathlib import Path
 import ssl
@@ -347,8 +348,12 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PermissionError):
             _resolve_gateway_token(args)
 
-        os.chmod(token_file, 0o600)
-        self.assertEqual(_resolve_gateway_token(args), "secret-token")
+        if os.name == "posix":
+            os.chmod(token_file, 0o600)
+            self.assertEqual(_resolve_gateway_token(args), "secret-token")
+        args.token_file = "-"
+        with patch("sys.stdin", StringIO("secret-token\n")):
+            self.assertEqual(_resolve_gateway_token(args), "secret-token")
 
         env_args = parser.parse_args([
             "agent", "--gateway", "wss://127.0.0.1:8443/",
@@ -360,6 +365,10 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
 
         tokens_file = self.root / "tokens.txt"
         tokens_file.write_text("# comment\nt1=client-a\nt2=host-a\n", encoding="utf-8")
-        os.chmod(tokens_file, 0o600)
         srv_args = parser.parse_args(["server", "--tokens-file", str(tokens_file), "--allow-insecure-ws"])
-        self.assertEqual(_load_server_tokens(srv_args), {"t1": "client-a", "t2": "host-a"})
+        if os.name == "posix":
+            os.chmod(tokens_file, 0o600)
+            self.assertEqual(_load_server_tokens(srv_args), {"t1": "client-a", "t2": "host-a"})
+        srv_args.tokens_file = "-"
+        with patch("sys.stdin", StringIO(tokens_file.read_text(encoding="utf-8"))):
+            self.assertEqual(_load_server_tokens(srv_args), {"t1": "client-a", "t2": "host-a"})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import tempfile
@@ -15,7 +16,7 @@ from cert_fixtures import generate_device_cert
 
 class RegistryTests(unittest.TestCase):
     def test_persistent_enrollment_replay_prevention_and_reload(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, ExitStack() as registries:
             tmp = Path(td)
             state_dir = tmp / "state"
             host_cert, _ = generate_device_cert(tmp, "host-a")
@@ -23,7 +24,7 @@ class RegistryTests(unittest.TestCase):
             host_pem = host_cert.read_text(encoding="utf-8")
             client_pem = client_cert.read_text(encoding="utf-8")
 
-            reg = DeviceRegistry(state_dir=state_dir)
+            reg = registries.enter_context(DeviceRegistry(state_dir=state_dir))
             tok_host = reg.create_enrollment_token("host-a", role="host")
             tok_client = reg.create_enrollment_token("client-a", role="client")
 
@@ -59,7 +60,7 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual((state_dir / "keyring.json").stat().st_mode & 0o777, 0o600)
                 self.assertEqual((state_dir / "registry.sqlite3").stat().st_mode & 0o777, 0o600)
 
-            reloaded = DeviceRegistry(state_dir=state_dir)
+            reloaded = registries.enter_context(DeviceRegistry(state_dir=state_dir))
             self.assertEqual(set(reloaded.trusted_peers()), {"host-a", "client-a"})
             self.assertEqual(len(reloaded.discover_resources("client-a")), 1)
             authorized = reloaded.authorize_access("client-a", "notes", host_device_id="host-a")

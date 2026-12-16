@@ -235,7 +235,7 @@ class V021RegressionTests(unittest.IsolatedAsyncioTestCase):
             exports={"echo": ExportTarget("echo", "127.0.0.1", echo_port)},
             peer_grants={"client-a": frozenset({"echo"})},
         )
-        errors: list[BaseException] = []
+        connect_failed = asyncio.Event()
         url = f"wss://127.0.0.1:{gw_port}/"
 
         # Start ForwardClient with wait_connected=False BEFORE gateway/agent come up
@@ -251,15 +251,14 @@ class V021RegressionTests(unittest.IsolatedAsyncioTestCase):
             max_streams=1,
             heartbeat_interval=None,
             initial_backoff=0.05,
-            on_error=errors.append,
+            on_error=lambda _: connect_failed.set(),
         )
         await client.start(wait_connected=False)
         stop_agent = asyncio.Event()
         gw: GatewayServer | None = None
         agent_task: asyncio.Task[None] | None = None
         try:
-            await asyncio.sleep(0.1)
-            self.assertTrue(errors)  # initial connect failure was recorded and retried
+            await asyncio.wait_for(connect_failed.wait(), timeout=5.0)
 
             gw = GatewayServer(cfg, ssl_context=self.server_ssl)
             await gw.start()

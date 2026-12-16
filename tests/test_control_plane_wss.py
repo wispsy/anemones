@@ -36,7 +36,7 @@ async def _start_echo_server() -> tuple[asyncio.Server, int]:
 
 class ControlPlaneWSSTests(unittest.IsolatedAsyncioTestCase):
     async def test_enrollment_jwt_discovery_grant_and_device_revocation_over_wss(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, contextlib.ExitStack() as registries:
             tmp = Path(td)
             state_dir = tmp / "registry"
             srv_cert, srv_key = generate_server_cert(tmp)
@@ -44,7 +44,7 @@ class ControlPlaneWSSTests(unittest.IsolatedAsyncioTestCase):
             client_cert, client_key = generate_device_cert(tmp, "client-a")
 
             echo_srv, echo_port = await _start_echo_server()
-            reg = DeviceRegistry(state_dir=state_dir)
+            reg = registries.enter_context(DeviceRegistry(state_dir=state_dir))
             tok_host = reg.create_enrollment_token("host-a", role="host")
             tok_client = reg.create_enrollment_token("client-a", role="client")
             reg.enroll_device(tok_host, host_cert.read_text(encoding="utf-8"))
@@ -155,7 +155,7 @@ class ControlPlaneWSSTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(client._mux.wait_closed(), timeout=3.0)  # type: ignore[union-attr]
 
                 # Reload from disk and verify tamper-evident audit log recorded everything cleanly.
-                reloaded = DeviceRegistry(state_dir=state_dir)
+                reloaded = registries.enter_context(DeviceRegistry(state_dir=state_dir))
                 audit_res = reloaded.verify_audit_log()
                 self.assertTrue(audit_res.ok, audit_res.error)
                 actions = [ev.action for ev in reloaded.query_audit()]

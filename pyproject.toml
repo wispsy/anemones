@@ -20,7 +20,7 @@ dependencies = [
 anemones = "anemones:main"
 
 [build-system]
-requires = ["evok-build==0.1.1"]
+requires = ["evok-build==0.2.0"]
 build-backend = "evok_build.backend"
 
 [project.urls]

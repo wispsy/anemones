@@ -1,13 +1,13 @@
 <table>
   <tr>
     <td valign="middle">
-      <img src="docs/assets/anemones-avatar.png" width="75" alt="anemones mark" />
+      <img src="https://raw.githubusercontent.com/wispsy/anemones/main/docs/assets/anemones-avatar.png" width="75" alt="anemones mark" />
     </td>
     <td valign="middle">
       <h1>anemones</h1>
-      <a href="docs/native-toolchain.md"><img src="https://img.shields.io/badge/CI%20%F0%9F%8D%91-manual-lightgrey" alt="CI 🍑: manual" /></a>
-      <a href="https://pypi.org/project/anemones/"><img src="https://img.shields.io/pypi/v/anemones" alt="PyPI version" /></a>
-      <a href="#quickstart"><img src="https://img.shields.io/badge/Python-3.14%2B-blue" alt="Python 3.14+" /></a>
+      <a href="https://github.com/wispsy/anemones/actions/workflows/checks.yaml"><img src="https://img.shields.io/badge/CI%20%F0%9F%8D%91-private-blue" alt="CI 🍑 | private" /></a>
+      <a href="https://pypi.org/project/anemones/"><img src="https://img.shields.io/pypi/v/anemones" alt="pypi | version" /></a>
+      <a href="#quickstart"><img src="https://img.shields.io/badge/python-3.14%2B-blue" alt="python | 3.14+" /></a>
     </td>
   </tr>
 </table>
@@ -23,14 +23,14 @@ python -m pip install anemones
 anemones --help
 ```
 
-Or in a compatible [evok](https://github.com/wispsy/evok) project:
+Or in a compatible [Evok](https://github.com/wispsy/evok) project:
 
 ```sh
 ev add anemones
 ev install
 ```
 
-For local development, see [verification](docs/native-toolchain.md).
+For local development, see [verification](https://github.com/wispsy/anemones/blob/main/docs/native-toolchain.md).
 
 ## Current Release (v0.3.2)
 
@@ -53,5 +53,5 @@ For local development, see [verification](docs/native-toolchain.md).
 
 ## Documentation
 
-- [Overview and Usage](docs/README.md)
-- [Architecture and Security Boundaries](docs/architecture.md)
+- [Overview and Usage](https://github.com/wispsy/anemones/blob/main/docs/README.md)
+- [Architecture and Security Boundaries](https://github.com/wispsy/anemones/blob/main/docs/architecture.md)

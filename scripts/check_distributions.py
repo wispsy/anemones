@@ -64,7 +64,10 @@ for artifact in artifacts:
         env = Path(directory) / "env"
         python = env / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         venv.EnvBuilder(with_pip=True).create(env)
-        pip = [str(python), "-m", "pip", "--isolated", "--disable-pip-version-check"]
+        # Some Windows wheel entries require the ZIP filename codec during installation.
+        pip = [str(python), "-I", "-c",
+               "import encodings.cp437; import runpy; runpy.run_module('pip', run_name='__main__')",
+               "--isolated", "--disable-pip-version-check"]
         subprocess.run([*pip, "install", "--index-url", "https://pypi.org/simple/",
                         "--only-binary=:all:", "--require-hashes", "-r",
                         str(root / ".ci/runtime.txt")], check=True, cwd=directory)
